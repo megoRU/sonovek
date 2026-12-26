@@ -1,42 +1,25 @@
 use super::{Input, Sink};
-use crate::wav;
+use crate::{com::Apartment, wav};
 use anyhow::{Context, Result, ensure};
 use std::{ptr, slice, thread, time::Duration};
 use windows::{
     Win32::{
-        Foundation::RPC_E_CHANGED_MODE,
         Media::{
             Audio::*, KernelStreaming::KSDATAFORMAT_SUBTYPE_PCM,
             Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
         },
         Storage::EnhancedStorage::PKEY_Devices_AudioDevice_RawProcessingSupported,
-        System::Com::{
-            StructuredStorage::{PropVariantClear, PropVariantToBoolean},
-            *,
+        System::{
+            Com::{
+                StructuredStorage::{PropVariantClear, PropVariantToBoolean},
+                *,
+            },
+            Variant::VT_BLOB,
         },
+        UI::Shell::PropertiesSystem::IPropertyStore,
     },
     core::HSTRING,
 };
-
-struct Apartment(bool);
-impl Apartment {
-    fn new() -> Result<Self> {
-        // CPAL or GPUI may have already initialized this worker's apartment.
-        let result = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-        if result == RPC_E_CHANGED_MODE {
-            return Ok(Self(false));
-        }
-        result.ok()?;
-        Ok(Self(true))
-    }
-}
-impl Drop for Apartment {
-    fn drop(&mut self) {
-        if self.0 {
-            unsafe { CoUninitialize() }
-        }
-    }
-}
 
 fn endpoint(id: &str) -> Result<IMMDevice> {
     unsafe {
@@ -45,19 +28,42 @@ fn endpoint(id: &str) -> Result<IMMDevice> {
         Ok(enumerator.GetDevice(&HSTRING::from(id))?)
     }
 }
-fn supports_raw(device: &IMMDevice) -> Result<bool> {
+fn supports_raw(store: &IPropertyStore) -> Result<bool> {
     unsafe {
-        let store = device.OpenPropertyStore(STGM_READ)?;
         let mut value = store.GetValue(&PKEY_Devices_AudioDevice_RawProcessingSupported)?;
         let supported = PropVariantToBoolean(&value);
         PropVariantClear(&mut value)?;
         Ok(supported?.as_bool())
     }
 }
-pub(super) fn has_raw(id: &str) -> Result<bool> {
+fn stereo(store: &IPropertyStore) -> Result<bool> {
+    unsafe {
+        // Read the shared device format without activating an audio client.
+        let mut value = store.GetValue(&PKEY_AudioEngine_DeviceFormat)?;
+        let variant = &value.Anonymous.Anonymous;
+        let stereo = variant.vt == VT_BLOB && {
+            let blob = variant.Anonymous.blob;
+            !blob.pBlobData.is_null()
+                && blob.cbSize as usize >= size_of::<WAVEFORMATEX>()
+                && blob
+                    .pBlobData
+                    .cast::<WAVEFORMATEX>()
+                    .read_unaligned()
+                    .nChannels
+                    >= 2
+        };
+        PropVariantClear(&mut value)?;
+        Ok(stereo)
+    }
+}
+pub(super) fn input_properties(id: &str) -> Result<(bool, bool)> {
     let _com = Apartment::new()?;
     let device = endpoint(id)?;
-    supports_raw(&device)
+    let store = unsafe { device.OpenPropertyStore(STGM_READ)? };
+    Ok((
+        stereo(&store).unwrap_or(false),
+        supports_raw(&store).unwrap_or(false),
+    ))
 }
 
 struct MixFormat(*mut WAVEFORMATEX);
@@ -75,7 +81,7 @@ pub(super) fn capture(input: &Input, raw: bool, sink: &mut Sink) -> Result<()> {
         let client: IAudioClient2 = device.Activate(CLSCTX_ALL, None)?;
         if raw {
             ensure!(
-                supports_raw(&device).unwrap_or(false),
+                supports_raw(&device.OpenPropertyStore(STGM_READ)?).unwrap_or(false),
                 "Этот микрофон не поддерживает WASAPI RAW"
             );
             client
@@ -117,11 +123,15 @@ pub(super) fn capture(input: &Input, raw: bool, sink: &mut Sink) -> Result<()> {
             sink.format.channels as usize <= channels,
             "Доступен только моно-вход"
         );
-        sink.rate = f.nSamplesPerSec;
+        sink.set_rate(f.nSamplesPerSec)?;
         client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 1_000_000, 0, mix.0, None)?;
         let capture: IAudioCaptureClient = client.GetService()?;
+        if !sink.recording() {
+            return Ok(());
+        }
         client.Start()?;
-        while sink.active() {
+        let mut first_packet = true;
+        while sink.recording() {
             if capture.GetNextPacketSize()? == 0 {
                 thread::sleep(Duration::from_millis(3));
                 continue;
@@ -129,11 +139,10 @@ pub(super) fn capture(input: &Input, raw: bool, sink: &mut Sink) -> Result<()> {
             let mut data = ptr::null_mut();
             let (mut frames, mut flags) = (0, 0);
             capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
-            if flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0
-                && !sink.frames.is_empty()
-            {
+            if flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0 && !first_packet {
                 sink.warning = Some("Windows сообщила о пропуске аудиоданных".into());
             }
+            first_packet = false;
             if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
                 for _ in 0..frames {
                     sink.push([0.; 2]);

@@ -1,0 +1,47 @@
+name: macOS ARM64
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
+      CARGO_BUILD_TARGET: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the native release
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          xcrun -sdk macosx metal --version
+          messages="$RUNNER_TEMP/sonovek-build.jsonl"
+          cargo build --locked --release --bin sonovek --message-format=json-render-diagnostics > "$messages"
+          package=$(cargo pkgid --locked -p sonovek)
+          assets=$(jq -ser --arg pkg "$package" 'map(select(.reason == "build-script-executed" and .package_id == $pkg)) | last.out_dir' "$messages")
+          echo "SONOVEK_ASSETS=$assets" >> "$GITHUB_ENV"
+      - name: Run tests on Apple Silicon
+        run: cargo test --locked --release
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Package and verify the mounted DMG
+        run: |
+          python -m pip install dmgbuild==2.0.0 Pillow==12.2.0
+          python installer/macos.py "target/$CARGO_BUILD_TARGET/release/sonovek" "$SONOVEK_ASSETS"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Sonovek-macOS-arm64
+          path: dist/*-macos-arm64.dmg
+          if-no-files-found: error

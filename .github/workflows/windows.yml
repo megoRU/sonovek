@@ -1,4 +1,4 @@
-name: Windows x64
+name: Desktop builds
 
 on:
   pull_request:
@@ -15,7 +15,11 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  macos:
+    uses: ./.github/workflows/macos.yml
+
   build:
+    name: Windows x64
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -80,7 +84,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: build
+    needs: [build, macos]
     if: github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
     permissions:
@@ -90,7 +94,11 @@ jobs:
         with:
           name: Sonovek-Windows-x64
           path: dist
-      - name: Publish the complete signed GitHub release
+      - uses: actions/download-artifact@v8
+        with:
+          name: Sonovek-macOS-arm64
+          path: macos
+      - name: Publish the desktop installers
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -98,4 +106,7 @@ jobs:
           if (Test-Path 'dist/test.pub') { throw 'Test signature cannot be published' }
           $files = (Get-ChildItem dist -File).FullName
           if ($files.Count -ne 4) { throw 'Incomplete release' }
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          $dmg = Get-Item -LiteralPath "macos/Sonovek-$version-macos-arm64.dmg" -ErrorAction Stop
+          $files = @($files) + $dmg.FullName
           gh release create $env:GITHUB_REF_NAME @files --repo $env:GITHUB_REPOSITORY --verify-tag --title "Sonovek $env:GITHUB_REF_NAME" --generate-notes

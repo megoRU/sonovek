@@ -1,6 +1,8 @@
 mod art;
 mod dialog;
 mod editor;
+mod effects;
+mod files;
 mod header;
 mod motion;
 mod screens;
@@ -30,6 +32,11 @@ const TEXT: u32 = 0xf6f5f8;
 const DIM: u32 = 0xa2a5b6;
 const ROSE: u32 = 0xff786e;
 const MINT: u32 = 0x70e2c1;
+const MONO_FONT: &str = if cfg!(target_os = "macos") {
+    "Menlo"
+} else {
+    "Consolas"
+};
 const COLORS: [u32; 5] = [MINT, 0xb7a1ff, ROSE, 0x82bdff, 0xf6ca7c];
 
 fn row() -> Div {
@@ -65,8 +72,19 @@ fn gradient(a: u32, b: u32) -> Background {
     )
 }
 fn clock(seconds: f64) -> String {
-    let ms = (seconds * 1000.) as usize;
-    format!("{:02}:{:02}.{:03}", ms / 60000, ms / 1000 % 60, ms % 1000)
+    let ms = (seconds * 1000.) as u64;
+    let minutes = ms / 60000;
+    let seconds = ms / 1000 % 60;
+    let millis = ms % 1000;
+    if minutes < 60 {
+        format!("{minutes:02}:{seconds:02}.{millis:03}")
+    } else {
+        format!(
+            "{}:{:02}:{seconds:02}.{millis:03}",
+            minutes / 60,
+            minutes % 60
+        )
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -95,8 +113,14 @@ enum Cmd {
     Record,
     Pause,
     Stop,
+    CancelRecording,
     Open,
+    ProjectMenu,
+    OpenProject,
+    SaveProject,
+    SaveProjectAs,
     Export,
+    ExportSettings(files::ExportSettings),
     Play,
     Rewind,
     Undo,
@@ -104,6 +128,9 @@ enum Cmd {
     Reset,
     Dismiss,
     Confirm,
+    History,
+    HistoryAt(usize),
+    DeleteTrack(usize),
     AddTrack,
     ImportInto(usize),
     RecordInto(usize),
@@ -116,16 +143,32 @@ enum Cmd {
     Split,
     Remove,
     Nudge(i32),
+    SelectRange,
+    CaptureNoise,
+    OpenEffect(effects::Effect),
+    SetEffect(effects::Effect),
+    PreviewEffect(effects::Preview),
 }
+struct HistoryEntry {
+    action: &'static str,
+    project: Project,
+    selected: usize,
+    clip: usize,
+    cursor: usize,
+}
+
 pub struct Studio {
+    #[cfg(target_os = "macos")]
+    titlebar_drag_pending: bool,
     auto_check: bool,
     update: Status,
     focus: FocusHandle,
     page: Page,
     return_to: Page,
     project: Project,
-    undo: VecDeque<Project>,
-    redo: Vec<Project>,
+    project_path: Option<PathBuf>,
+    undo: VecDeque<HistoryEntry>,
+    redo: Vec<HistoryEntry>,
     selected: usize,
     clip: usize,
     cursor: usize,
@@ -144,6 +187,7 @@ pub struct Studio {
     scroll: ScrollHandle,
     timeline: Rc<Cell<Bounds<Pixels>>>,
     dragging: Option<Drag>,
+    effects: effects::EffectState,
 }
 impl Studio {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -181,12 +225,15 @@ impl Studio {
         })
         .detach();
         let mut studio = Self {
+            #[cfg(target_os = "macos")]
+            titlebar_drag_pending: false,
             auto_check: update::auto_check(),
             update: Status::Idle,
             focus,
             page: Page::Home,
             return_to: Page::Home,
             project: Project::default(),
+            project_path: None,
             undo: VecDeque::new(),
             redo: Vec::new(),
             selected: 0,
@@ -207,6 +254,7 @@ impl Studio {
             scroll: ScrollHandle::new(),
             timeline: Rc::default(),
             dragging: None,
+            effects: Default::default(),
         };
         studio.schedule_updates(cx);
         studio
@@ -214,16 +262,53 @@ impl Studio {
     fn error(&mut self, message: impl Into<String>) {
         self.note = Some((message.into(), true));
     }
-    fn checkpoint(&mut self) {
+    fn checkpoint(&mut self, action: &'static str) {
+        self.effects.selection = None;
         self.player = None;
-        self.remember_edit();
+        self.remember_edit(action);
     }
-    fn remember_edit(&mut self) {
+    fn remember_edit(&mut self, action: &'static str) {
         if self.undo.len() >= 32 {
             self.undo.pop_front();
         }
-        self.undo.push_back(self.project.clone());
+        self.undo.push_back(HistoryEntry {
+            action,
+            project: self.project.clone(),
+            selected: self.selected,
+            clip: self.clip,
+            cursor: self.cursor,
+        });
         self.redo.clear();
+        self.dirty = true;
+    }
+    fn travel_history(&mut self, target: usize) {
+        if target > self.undo.len() + self.redo.len() || target == self.undo.len() {
+            return;
+        }
+        self.player = None;
+        self.effects.selection = None;
+        self.effects.preview = None;
+        while self.undo.len() != target {
+            let backwards = target < self.undo.len();
+            let entry = if backwards {
+                self.undo.pop_back()
+            } else {
+                self.redo.pop()
+            };
+            let Some(mut entry) = entry else { break };
+            std::mem::swap(&mut self.project, &mut entry.project);
+            std::mem::swap(&mut self.clip, &mut entry.clip);
+            std::mem::swap(&mut self.selected, &mut entry.selected);
+            std::mem::swap(&mut self.cursor, &mut entry.cursor);
+            if backwards {
+                self.redo.push(entry);
+            } else {
+                self.undo.push_back(entry);
+            }
+        }
+        if !self.project.tracks.is_empty() {
+            self.scroll.scroll_to_item(self.selected);
+        }
         self.dirty = true;
     }
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -267,16 +352,13 @@ impl Studio {
     }
     fn open(&mut self, cx: &mut Context<Self>) {
         self.player = None;
-        self.busy = Some("Открытие WAV…");
-        let picker = cx.prompt_for_paths_with_extension(
-            PathPromptOptions {
-                files: true,
-                directories: false,
-                multiple: true,
-                prompt: Some("Добавить дорожки".into()),
-            },
-            "wav",
-        );
+        self.busy = Some("Открытие аудио…");
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Добавить дорожки".into()),
+        });
         let mut rate = (self.project.len() > 0).then_some(self.project.format.rate);
         let target = self.empty_target(self.page);
         let executor = cx.background_executor().clone();
@@ -284,8 +366,8 @@ impl Studio {
             let result: anyhow::Result<_> = async {
                 let Some(files) = picker
                     .await
-                    .map_err(|_| anyhow::anyhow!("Выбор WAV прерван"))?
-                    .map_err(|_| anyhow::anyhow!("Не удалось открыть окно выбора WAV"))?
+                    .map_err(|_| anyhow::anyhow!("Выбор аудиофайлов прерван"))?
+                    .map_err(|_| anyhow::anyhow!("Не удалось открыть окно выбора аудиофайлов"))?
                 else {
                     return Ok(None);
                 };
@@ -293,11 +375,11 @@ impl Studio {
                     .spawn(async move {
                         let mut tracks = Vec::new();
                         for path in files {
-                            let (track, f) = wav::read(&path, rate).map_err(|e| {
+                            let (track, f) = crate::import::read(&path, rate).map_err(|e| {
                                 anyhow::anyhow!(
                                     "{} — {}",
                                     path.file_name().unwrap_or_default().to_string_lossy(),
-                                    dialog::message(&e)
+                                    dialog::import_message(&e)
                                 )
                             })?;
                             rate = Some(f.rate);
@@ -312,7 +394,7 @@ impl Studio {
                 s.busy = None;
                 match result {
                     Ok(Some(tracks)) if !tracks.is_empty() => {
-                        s.checkpoint();
+                        s.checkpoint("Импорт аудио");
                         let mut target = target;
                         for (t, f) in tracks {
                             s.selected = s.project.add(t, f, target.take());
@@ -320,60 +402,6 @@ impl Studio {
                         s.clip = 0;
                         s.scroll.scroll_to_item(s.selected);
                         s.page = Page::Editor;
-                    }
-                    Err(e) => s.error(dialog::message(&e)),
-                    _ => {}
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-    fn export(&mut self, cx: &mut Context<Self>) {
-        self.player = None;
-        self.busy = Some("Экспорт WAV…");
-        let project = self.project.clone();
-        let dir = std::env::var_os("USERPROFILE")
-            .or_else(|| std::env::var_os("HOME"))
-            .map(PathBuf::from)
-            .unwrap_or_default();
-        let picker = cx.prompt_for_new_path_with_extension(&dir, Some("Sonovek.wav"), "wav");
-        let executor = cx.background_executor().clone();
-        cx.spawn(async move |this, cx| {
-            let result: anyhow::Result<_> = async {
-                let Some(mut path) = picker
-                    .await
-                    .map_err(|_| anyhow::anyhow!("Выбор папки прерван"))?
-                    .map_err(|_| anyhow::anyhow!("Не удалось открыть окно сохранения WAV"))?
-                else {
-                    return Ok(None);
-                };
-                if path.extension().is_none() {
-                    path.set_extension("wav");
-                    anyhow::ensure!(
-                        !path.exists(),
-                        "Файл уже существует. Выберите его с расширением .wav"
-                    );
-                }
-                executor
-                    .spawn(async move {
-                        wav::write(&path, &project)?;
-                        Ok(Some(path))
-                    })
-                    .await
-            }
-            .await;
-            let _ = this.update(cx, |s, cx| {
-                s.busy = None;
-                match result {
-                    Ok(Some(path)) => {
-                        // A mixdown cannot restore separate tracks or muted audio.
-                        s.dirty = s.project.tracks.len() > 1
-                            || s.project
-                                .tracks
-                                .iter()
-                                .any(|t| t.muted || t.clips.len() > 1);
-                        s.note = Some((format!("Сохранено в {}", path.display()), false));
                     }
                     Err(e) => s.error(dialog::message(&e)),
                     _ => {}
@@ -405,8 +433,14 @@ impl Studio {
         }
         self.note = None;
         self.dragging = None;
+        self.effects.menu = None;
         let has = !self.project.tracks.is_empty();
         match cmd {
+            Cmd::SelectRange => self.effects.select_mode = !self.effects.select_mode,
+            Cmd::CaptureNoise => self.capture_noise(cx),
+            Cmd::OpenEffect(effect) if self.effects.selection.is_some() => {
+                self.show_dialog(Dialog::Effect(effect));
+            }
             Cmd::Settings => self.page = Page::Settings,
             Cmd::AutoCheck => match update::set_auto_check(!self.auto_check) {
                 Ok(()) => {
@@ -472,13 +506,24 @@ impl Studio {
                     self.busy = Some("Подготовка дорожки…");
                 }
             }
+            Cmd::CancelRecording if self.session.is_some() => {
+                self.show_dialog(Dialog::CancelRecording);
+            }
             Cmd::Open | Cmd::ImportInto(_) => {
                 if let Cmd::ImportInto(i) = cmd {
                     self.select_track(i);
                 }
                 self.open(cx);
             }
-            Cmd::Export if self.project.len() > 0 => self.export(cx),
+            Cmd::ProjectMenu => self.show_dialog(Dialog::Project),
+            Cmd::OpenProject if self.dirty => self.show_dialog(Dialog::ReplaceProject),
+            Cmd::OpenProject => self.open_project(cx),
+            Cmd::SaveProject | Cmd::SaveProjectAs => {
+                self.save_file(None, matches!(cmd, Cmd::SaveProjectAs), cx)
+            }
+            Cmd::Export if self.project.len() > 0 => self.show_dialog(Dialog::Export(
+                files::ExportSettings::new(self.project.format),
+            )),
             Cmd::Rewind => {
                 self.player = None;
                 self.cursor = 0;
@@ -489,26 +534,15 @@ impl Studio {
                     self.play()
                 }
             }
-            Cmd::Undo | Cmd::Redo => {
-                let prev = if matches!(cmd, Cmd::Undo) {
-                    self.undo.pop_back()
-                } else {
-                    self.redo.pop()
-                };
-                if let Some(p) = prev {
-                    self.player = None;
-                    let old = std::mem::replace(&mut self.project, p);
-                    if matches!(cmd, Cmd::Undo) {
-                        self.redo.push(old)
-                    } else {
-                        self.undo.push_back(old)
-                    }
-                    self.dirty = true;
-                }
+            Cmd::History => self.show_dialog(Dialog::History),
+            Cmd::DeleteTrack(i) if i < self.project.tracks.len() => {
+                self.show_dialog(Dialog::DeleteTrack(i))
             }
+            Cmd::Undo => self.travel_history(self.undo.len().saturating_sub(1)),
+            Cmd::Redo => self.travel_history(self.undo.len() + 1),
             Cmd::Reset => self.show_dialog(Dialog::Reset),
             Cmd::AddTrack => {
-                self.checkpoint();
+                self.checkpoint("Добавление дорожки");
                 self.selected = self.project.tracks.len();
                 self.clip = 0;
                 self.project.tracks.push(Track {
@@ -519,7 +553,11 @@ impl Studio {
             }
             Cmd::Select(i) => self.select_track(i),
             Cmd::Solo(i) | Cmd::Mute(i) | Cmd::Gain(i, _) => {
-                self.remember_edit();
+                self.remember_edit(match cmd {
+                    Cmd::Solo(_) => "Соло",
+                    Cmd::Mute(_) => "Заглушение дорожки",
+                    _ => "Громкость дорожки",
+                });
                 self.select_track(i);
                 let t = &mut self.project.tracks[i];
                 match cmd {
@@ -533,17 +571,15 @@ impl Studio {
                 }
             }
             Cmd::Remove if has => {
-                self.checkpoint();
-                let track = &mut self.project.tracks[self.selected];
-                if track.clips.len() > 1 {
-                    track.clips.remove(self.clip);
+                if self.project.tracks[self.selected].clips.len() > 1 {
+                    self.checkpoint("Удаление клипа");
+                    self.project.tracks[self.selected].clips.remove(self.clip);
                 } else {
-                    self.project.tracks.remove(self.selected);
-                    self.clip = 0;
+                    self.show_dialog(Dialog::DeleteTrack(self.selected));
                 }
             }
             Cmd::Nudge(d) if has && !self.project.tracks[self.selected].clips.is_empty() => {
-                self.checkpoint();
+                self.checkpoint("Сдвиг клипа");
                 let t = &mut self.project.tracks[self.selected];
                 let start = t.clips[self.clip]
                     .start
@@ -553,7 +589,11 @@ impl Studio {
             Cmd::Split | Cmd::TrimLeft | Cmd::TrimRight
                 if has && let Some(i) = self.project.tracks[self.selected].cut_at(self.cursor) =>
             {
-                self.checkpoint();
+                self.checkpoint(match cmd {
+                    Cmd::Split => "Разделение клипа",
+                    Cmd::TrimLeft => "Обрезка слева",
+                    _ => "Обрезка справа",
+                });
                 let t = &mut self.project.tracks[self.selected];
                 self.clip = i;
                 match cmd {
@@ -582,31 +622,41 @@ impl Studio {
     }
     fn select_track(&mut self, i: usize) {
         if self.selected != i {
+            self.effects.selection = None;
             self.selected = i;
             self.clip = self.project.tracks[i].clip_at(self.cursor).unwrap_or(0);
         }
     }
     fn tick(&mut self, window: &mut Window) {
         if let Some(p) = &self.player {
-            self.cursor = p.cursor.load(Relaxed);
+            let position = p.cursor.load(Relaxed);
+            let end = if self.effects.preview.is_some() {
+                self.effects.selection.as_ref().map_or(0, |range| range.end)
+            } else {
+                self.cursor = position;
+                self.project.len()
+            };
             if let Ok(e) = p.errors.try_recv() {
                 self.error(dialog::message(&e));
                 self.player = None;
-            } else if self.cursor >= self.project.len() {
+            } else if position >= end {
                 self.player = None;
+            }
+            if self.player.is_none() {
+                self.effects.preview = None;
             }
         }
         if let Some(s) = &self.session {
-            loop {
-                match s.events.try_recv() {
-                    Ok(recording::Event::Level(sec, peak)) => {
+            while let Some(event) = s.next_event() {
+                match event {
+                    recording::Event::Level(sec, peak) => {
                         self.elapsed = sec;
                         if self.levels.len() >= 160 {
                             self.levels.pop_front();
                         }
                         self.levels.push_back(peak);
                     }
-                    Ok(recording::Event::Finished(result)) => {
+                    recording::Event::Finished(result) => {
                         self.session = None;
                         self.busy = None;
                         match result {
@@ -615,7 +665,7 @@ impl Studio {
                                 self.error(dialog::message(&e));
                             }
                             Ok((mut t, warning)) => {
-                                self.checkpoint();
+                                self.checkpoint("Запись дорожки");
                                 t.clips[0].start = self.cursor;
                                 let target = self.empty_target(self.return_to);
                                 self.selected = self.project.add(t, self.format, target);
@@ -629,19 +679,20 @@ impl Studio {
                         }
                         break;
                     }
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    recording::Event::Cancelled => {
                         self.session = None;
                         self.busy = None;
-                        self.page = Page::Setup;
-                        self.error("Поток записи прерван");
+                        self.page = self.return_to;
                         break;
                     }
-                    Err(_) => break,
                 }
             }
         }
         if matches!(self.dialog, Some(Dialog::Busy)) && self.busy.is_none()
-            || matches!(self.dialog, Some(Dialog::Recording)) && self.session.is_none()
+            || matches!(
+                self.dialog,
+                Some(Dialog::Recording | Dialog::CancelRecording)
+            ) && self.session.is_none()
         {
             self.dialog = None;
         }
@@ -654,6 +705,10 @@ impl Studio {
             return;
         }
         let key = e.keystroke.key.as_str();
+        if self.effects.menu.take().is_some() {
+            cx.notify();
+            return;
+        }
         if self.dialog.is_some() {
             if key == "escape" {
                 self.act(Cmd::Dismiss, w, cx);
@@ -664,18 +719,25 @@ impl Studio {
         let cmd = match (self.page, key, ctrl) {
             (Page::Home | Page::Editor, "r", false) => Cmd::Setup,
             (Page::Home, "e", false) => Cmd::Editor,
+            (Page::Home | Page::Editor, "o", true) if e.keystroke.modifiers.shift => {
+                Cmd::OpenProject
+            }
             (Page::Home | Page::Editor, "o", true) => Cmd::Open,
             (Page::Setup, "escape", _) => Cmd::Back,
             (Page::Setup, "enter", _) => Cmd::Record,
             (Page::Recording, "space", _) => Cmd::Pause,
             (Page::Recording, "enter", _) => Cmd::Stop,
+            (Page::Recording, "escape", _) => Cmd::CancelRecording,
             (Page::Editor | Page::Settings, "escape", _) => Cmd::Home,
             (Page::Editor, "space", _) => Cmd::Play,
             (Page::Editor, "home", _) => Cmd::Rewind,
             (Page::Editor, "t", true) => Cmd::AddTrack,
             (Page::Editor, "delete", _) => Cmd::Remove,
-            (Page::Editor, "s", true) => Cmd::Export,
+            (Page::Editor, "s", true) if e.keystroke.modifiers.shift => Cmd::SaveProjectAs,
+            (Page::Editor, "s", true) => Cmd::SaveProject,
+            (Page::Editor, "e", true) => Cmd::Export,
             (Page::Editor, "s", false) => Cmd::Split,
+            (Page::Editor, "z", true) if e.keystroke.modifiers.shift => Cmd::Redo,
             (Page::Editor, "z", true) => Cmd::Undo,
             (Page::Editor, "y", true) => Cmd::Redo,
             _ => return,
@@ -791,7 +853,7 @@ impl Studio {
             .relative()
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
-            .font_family("Segoe UI")
+            .when(!cfg!(target_os = "macos"), |el| el.font_family("Segoe UI"))
             .text_size(px(14.))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
@@ -800,7 +862,8 @@ impl Studio {
             .when_some(
                 self.busy
                     .map(|b| (b.to_string(), false))
-                    .or_else(|| self.note.clone()),
+                    .or_else(|| self.note.clone())
+                    .filter(|_| !matches!(self.dialog, Some(Dialog::Effect(_)))),
                 |el, (msg, error)| {
                     let color = if error { ROSE } else { MINT };
                     let dismiss = self.busy.is_none();
@@ -864,8 +927,23 @@ impl Studio {
                     )
                 },
             )
+            .when_some(self.effects.menu, |el, point| {
+                el.child(self.effect_menu(point, cx))
+            })
             .when_some(self.dialog, |el, dialog| {
                 el.child(self.dialog_view(dialog, cx))
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clock;
+
+    #[test]
+    fn clock_keeps_hours_on_long_takes() {
+        assert_eq!(clock(3599.5), "59:59.500");
+        assert_eq!(clock(3600.), "1:00:00.000");
+        assert_eq!(clock(100. * 3600. + 65.25), "100:01:05.250");
     }
 }

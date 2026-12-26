@@ -22,17 +22,46 @@ impl Studio {
                 el.child(label(format!("v{}", update::VERSION), 12., DIM))
             })
             .when(editor, |el| {
+                let name = self
+                    .project_path
+                    .as_ref()
+                    .and_then(|p| p.file_stem())
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Редактор");
                 el.child(enter(
                     "editor-title",
-                    label(" /  Редактор", 14., DIM).truncate(),
+                    label(format!(" /  {name}"), 14., DIM).truncate(),
                     0,
                 ))
             });
 
-        row()
+        #[cfg(target_os = "macos")]
+        let title = title
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|s, event: &MouseDownEvent, window, _| {
+                    s.titlebar_drag_pending = event.click_count == 1;
+                    if event.click_count == 2 {
+                        window.titlebar_double_click();
+                    }
+                }),
+            )
+            .on_mouse_down_out(cx.listener(|s, _, _, _| s.titlebar_drag_pending = false))
+            .on_mouse_move(cx.listener(|s, event: &MouseMoveEvent, window, _| {
+                if std::mem::take(&mut s.titlebar_drag_pending)
+                    && event.pressed_button == Some(MouseButton::Left)
+                {
+                    window.start_window_move();
+                }
+            }));
+
+        let bar = row()
             .w_full()
             .h(px(52.))
             .flex_none()
+            .when(cfg!(target_os = "macos") && !window.is_fullscreen(), |el| {
+                el.pl(px(76.))
+            })
             .when(self.page == Page::Home, |el| el.bg(rgb(0x18181f)))
             .when(editor, |el| {
                 el.child(button(cx, "home", Cmd::Home, "arrow-left", "", PANEL, true).ml_3())
@@ -64,10 +93,22 @@ impl Studio {
                 .child(
                     button(
                         cx,
+                        "open-project",
+                        Cmd::OpenProject,
+                        "folder-open",
+                        "Открыть проект",
+                        PANEL,
+                        true,
+                    )
+                    .mr_2(),
+                )
+                .child(
+                    button(
+                        cx,
                         "open",
                         Cmd::Open,
                         "folder-open",
-                        "Открыть WAV",
+                        "Открыть аудио",
                         PANEL,
                         true,
                     )
@@ -76,35 +117,34 @@ impl Studio {
             })
             .when(editor, |el| {
                 el.child(enter("editor-actions", self.editor_actions(cx), 0))
-            })
-            .when(cfg!(windows) && !window.is_fullscreen(), |el| {
-                el.child(window_controls(window))
-            })
+            });
+        #[cfg(windows)]
+        let bar = bar.when(!window.is_fullscreen(), |el| {
+            el.child(window_controls(window))
+        });
+        bar
     }
 
     fn editor_actions(&self, cx: &Context<Self>) -> Div {
-        let has = !self.project.tracks.is_empty();
         row()
             .flex_none()
             .gap_2()
             .mr_4()
-            .when(has, |el| {
-                el.child(button(
-                    cx,
-                    "reset",
-                    Cmd::Reset,
-                    "file-plus",
-                    "Новый",
-                    PANEL,
-                    true,
-                ))
-            })
+            .child(button(
+                cx,
+                "project",
+                Cmd::ProjectMenu,
+                "folder-open",
+                "Проект",
+                PANEL,
+                true,
+            ))
             .child(button(
                 cx,
                 "open",
                 Cmd::Open,
                 "folder-plus",
-                "Добавить WAV",
+                "Добавить аудио",
                 PANEL,
                 true,
             ))
@@ -114,13 +154,14 @@ impl Studio {
                 "export",
                 Cmd::Export,
                 "download",
-                "Экспорт WAV",
+                "Экспорт",
                 MINT,
                 self.project.len() > 0,
             ))
     }
 }
 
+#[cfg(windows)]
 fn window_controls(window: &Window) -> Div {
     use WindowControlArea::{Close, Max, Min};
     let maximize = if window.is_maximized() {

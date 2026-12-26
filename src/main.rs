@@ -4,8 +4,13 @@
 )]
 
 mod audio;
+#[cfg(windows)]
+mod com;
 #[cfg(all(debug_assertions, feature = "hot-reload"))]
 mod hmr;
+mod import;
+#[cfg(windows)]
+mod mp3;
 mod recording;
 mod ui;
 mod update;
@@ -23,6 +28,7 @@ gpui_kit_assets::icon_assets!(
         ChevronLeft,
         ChevronRight,
         CircleAlert,
+        Copy,
         Download,
         FilePlus,
         FolderOpen,
@@ -37,6 +43,7 @@ gpui_kit_assets::icon_assets!(
         Plus,
         Redo2,
         RefreshCw,
+        Save,
         Scissors,
         Settings,
         SkipBack,
@@ -66,12 +73,14 @@ fn main() {
                     window_min_size: Some(size(px(940.), px(660.))),
                     // Keep the playhead and recording meters smooth when focus moves elsewhere.
                     inactive_frame_interval: None,
+                    app_owns_titlebar_drag: cfg!(target_os = "macos"),
                     #[cfg(target_os = "linux")]
                     icon: Some(image::load_from_memory(LOGO).unwrap().into_rgba8().into()),
                     titlebar: Some(TitlebarOptions {
                         title: Some("Sonovek".into()),
-                        appears_transparent: cfg!(windows),
-                        ..Default::default()
+                        appears_transparent: cfg!(any(windows, target_os = "macos")),
+                        traffic_light_position: cfg!(target_os = "macos")
+                            .then(|| point(px(16.), px(19.))),
                     }),
                     ..Default::default()
                 },

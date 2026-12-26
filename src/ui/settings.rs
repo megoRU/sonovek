@@ -34,7 +34,7 @@ impl Studio {
             Status::Available(_) => Status::Downloading,
             Status::Ready(..) => {
                 if !self.can_restart() {
-                    self.error("Есть несохранённые правки. Экспортируйте запись и закройте проект перед установкой.");
+                    self.error("Есть несохранённые правки. Сохраните проект перед установкой.");
                     return;
                 }
                 self.busy = Some("Установка и перезапуск…");

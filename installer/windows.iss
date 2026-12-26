@@ -19,6 +19,7 @@ DefaultDirName={localappdata}\Programs\Sonovek
 DisableProgramGroupPage=yes
 DisableDirPage=auto
 DisableWelcomePage=no
+ShowLanguageDialog=no
 UsePreviousTasks=yes
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
@@ -40,11 +41,10 @@ CloseApplications=no
 RestartApplications=no
 
 [Languages]
-Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 
 [Tasks]
-Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked checkedonce; Check: not IsUpdate
 
 [Files]
 Source: "..\target\release\sonovek.exe"; DestDir: "{app}"; Flags: ignoreversion

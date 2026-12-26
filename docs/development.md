@@ -42,7 +42,7 @@
 [GitHub Actions](../.github/workflows/windows.yml) собирает редактор и установщик,
 запускает тесты, проверяет установку, повторную установку, удаление и подписи.
 Для обычных сборок CI использует одноразовый тестовый ключ. Публикацию запускает
-тег вида `v0.1.1`, совпадающий с версией пакета в `Cargo.toml`.
+тег вида `v0.1.2`, совпадающий с версией пакета в `Cargo.toml`.
 
 Перед первым релизом добавьте в [секреты GitHub Actions](https://github.com/megoRU/sonovek/settings/secrets/actions)
 секрет `SONOVEK_SIGNING_KEY` с полным содержимым PEM-файла Ed25519 в формате PKCS#8,
@@ -63,6 +63,17 @@
 [![Последний релиз](https://img.shields.io/github/v/release/megoRU/sonovek?style=flat-square&color=007ec6)](https://github.com/megoRU/sonovek/releases/latest)
 [![Загрузки](https://img.shields.io/github/downloads/megoRU/sonovek/total?style=flat-square&color=4c1)](https://github.com/megoRU/sonovek/releases)
 ```
+
+## Сборка macOS для Apple Silicon
+
+Задача [macOS ARM64](../.github/workflows/macos.yml) собирает приложение для
+macOS 15 и новее, запускает тесты и сохраняет образ в артефакт
+`Sonovek-macOS-arm64`. Её можно запустить отдельно через **Run workflow**.
+При выпуске по тегу общий workflow добавляет DMG к релизу вместе с Windows-установщиком.
+
+Чтобы установить Sonovek, откройте DMG и перетащите приложение в Applications.
+При первом обращении к микрофону macOS запросит разрешение на запись.
+CI использует локальную подпись ad hoc. Нотаризация Apple в сборку не входит.
 
 ## Сторонние компоненты
 

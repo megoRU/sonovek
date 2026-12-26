@@ -1,9 +1,20 @@
-use anyhow::{Context, Result, ensure};
+mod dynamics;
+mod equalizer;
+mod noise;
+pub mod project_file;
+mod storage;
+pub use dynamics::{Compressor, Limiter};
+pub use equalizer::Equalizer;
+pub use noise::{NoiseProfile, NoiseSettings};
+use storage::Samples;
+pub use storage::TrackWriter;
+pub(crate) use storage::{render_mix, resampled_len};
+
+use anyhow::{Context, Result};
 use cpal::{
     FromSample, SampleFormat, SizedSample,
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
-use rubato::{FftFixedInOut, Resampler};
 use std::sync::{
     Arc,
     atomic::{AtomicU32, AtomicUsize, Ordering},
@@ -12,7 +23,6 @@ use std::sync::{
 
 pub type Frame = [f32; 2];
 pub const BLOCK: usize = 256;
-pub const MAX_FRAMES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Format {
@@ -49,52 +59,6 @@ impl Format {
     }
 }
 
-fn gcd(mut a: u32, mut b: u32) -> u32 {
-    while b != 0 {
-        (a, b) = (b, a % b);
-    }
-    a
-}
-
-pub fn resample(input: Vec<Frame>, from: u32, to: u32) -> Result<Vec<Frame>> {
-    ensure!(from > 0 && to > 0, "Некорректная частота дискретизации");
-    if from == to {
-        return Ok(input);
-    }
-    let frames = ((input.len() as u64 * to as u64 + from as u64 / 2) / from as u64) as usize;
-    ensure!(
-        frames <= MAX_FRAMES,
-        "Слишком длинная дорожка после пересчёта частоты"
-    );
-    // Rubato 0.14 rounds the requested size in output frames. Both block lengths
-    // must be even so the sinc center and output_delay() describe the same instant.
-    let output_period = (to / gcd(from, to)) as usize;
-    let chunk = 2048_usize.next_multiple_of(2 * output_period);
-    let mut fft = FftFixedInOut::<f32>::new(from as usize, to as usize, chunk, 2)
-        .context("Не удалось настроить пересчёт частоты звука")?;
-    let mut src = fft.input_buffer_allocate(true);
-    let mut dst = fft.output_buffer_allocate(true);
-    let mut result = Vec::with_capacity(frames);
-    let mut read = 0;
-    let mut skip = fft.output_delay();
-    // Pad the last block and flush the overlap, compensating the filter delay.
-    while result.len() < frames {
-        for i in 0..fft.input_frames_next() {
-            let frame = input.get(read + i).copied().unwrap_or_default();
-            src[0][i] = frame[0];
-            src[1][i] = frame[1];
-        }
-        let (used, written) = fft
-            .process_into_buffer(&src, &mut dst, None)
-            .context("Не удалось пересчитать частоту звука")?;
-        read += used;
-        let end = written.min(skip + frames - result.len());
-        result.extend((skip..end).map(|i| [dst[0][i], dst[1][i]]));
-        skip = skip.saturating_sub(written);
-    }
-    Ok(result)
-}
-
 #[derive(Clone, Default)]
 pub struct Track {
     pub name: String,
@@ -107,41 +71,134 @@ pub struct Track {
 
 #[derive(Clone)]
 pub struct Clip {
-    samples: Arc<Vec<Frame>>,
-    peaks: Arc<Vec<Vec<f32>>>,
+    pieces: Arc<Vec<Piece>>,
     pub start: usize,
     offset: usize,
     pub len: usize,
+    // Source coordinates keep split and trimmed clips on the same envelope.
+    fade: Option<std::ops::Range<usize>>,
+}
+
+// Edits replace only the selected samples. Split clips and undo snapshots
+// continue to share their original audio and waveform caches.
+#[derive(Clone)]
+struct Piece {
+    start: usize,
+    offset: usize,
+    data: Arc<WaveData>,
+}
+
+struct WaveData {
+    samples: Samples,
+    peaks: Vec<Vec<f32>>,
+}
+
+fn intersection(clips: &[Clip], target: &std::ops::Range<usize>) -> Option<std::ops::Range<usize>> {
+    let start = target.start.max(clips.first()?.start);
+    let end = target.end.min(clips.last()?.end());
+    (start < end).then_some(start..end)
+}
+
+struct Selection<'a> {
+    clips: &'a [Clip],
+    range: std::ops::Range<usize>,
+    rate: u32,
+}
+
+impl Selection<'_> {
+    fn frames(&self) -> impl Iterator<Item = Frame> {
+        self.clips.iter().flat_map(|clip| {
+            let start = self.range.start.max(clip.start);
+            let end = self.range.end.min(clip.end());
+            (start..end).map(move |at| clip.sample(at - clip.start))
+        })
+    }
+
+    // Crossfade over 3 ms only where an edit meets untouched audio.
+    fn blend(&self, at: usize) -> f32 {
+        let ramp = (self.rate as f32 * 0.003).max(1.);
+        let mut blend = 1f32;
+        if self.range.start > self.clips[0].start {
+            blend = blend.min((at - self.range.start) as f32 / ramp);
+        }
+        if self.range.end < self.clips.last().unwrap().end() {
+            blend = blend.min((self.range.end - 1 - at) as f32 / ramp);
+        }
+        blend
+    }
 }
 
 impl Track {
-    pub fn new(name: String, samples: Vec<Frame>) -> Result<Self> {
-        ensure!(!samples.is_empty(), "Пустая дорожка");
-        let mut peaks = vec![
-            samples
-                .chunks(BLOCK)
-                .map(|chunk| chunk.iter().flatten().fold(0f32, |v, s| v.max(s.abs())))
-                .collect::<Vec<_>>(),
-        ];
-        // Bound waveform work by the number of visible bars even on long takes.
-        while let Some(level) = peaks.last().filter(|level| level.len() > 8) {
-            let next = level
-                .chunks(8)
-                .map(|chunk| chunk.iter().copied().fold(0., f32::max))
-                .collect();
-            peaks.push(next);
+    // One continuous render across cuts. Gaps reset the processor, and the
+    // original track stays available for preview and undo.
+    fn process_selection(
+        mut self,
+        range: std::ops::Range<usize>,
+        rate: u32,
+        mut render: impl FnMut(&Selection<'_>, &mut TrackWriter) -> Result<()>,
+    ) -> Result<Self> {
+        for clips in self.clips.chunk_by_mut(|a, b| a.end() == b.start) {
+            let Some(selected) = intersection(clips, &range) else {
+                continue;
+            };
+            let mut writer = TrackWriter::new(rate, rate, 32)?;
+            render(
+                &Selection {
+                    clips,
+                    range: selected.clone(),
+                    rate,
+                },
+                &mut writer,
+            )?;
+            let data = Arc::new(writer.finish_audio()?);
+            anyhow::ensure!(
+                data.samples.len() == selected.len(),
+                "Эффект изменил длину выделения"
+            );
+            for clip in clips {
+                let start = selected.start.max(clip.start);
+                let end = selected.end.min(clip.end());
+                if start < end {
+                    clip.replace_audio(
+                        start - clip.start..end - clip.start,
+                        data.clone(),
+                        start - selected.start,
+                    );
+                }
+            }
         }
-        Ok(Self {
+        Ok(self)
+    }
+
+    fn gain(&self) -> f32 {
+        10f32.powf(self.gain_db as f32 / 20.)
+    }
+
+    #[cfg(test)]
+    pub fn new(name: String, samples: Vec<Frame>) -> Result<Self> {
+        let mut writer = TrackWriter::new(48000, 48000, 32)?;
+        for frame in samples {
+            writer.push(frame)?;
+        }
+        writer.finish(name)
+    }
+
+    fn from_audio(name: String, audio: WaveData) -> Self {
+        Self {
             name,
             clips: vec![Clip {
-                len: samples.len(),
-                samples: Arc::new(samples),
-                peaks: Arc::new(peaks),
+                len: audio.samples.len(),
+                pieces: Arc::new(vec![Piece {
+                    start: 0,
+                    offset: 0,
+                    data: Arc::new(audio),
+                }]),
                 start: 0,
                 offset: 0,
+                fade: None,
             }],
             ..Self::default()
-        })
+        }
     }
     pub fn end(&self) -> usize {
         self.clips.last().map_or(0, Clip::end)
@@ -149,6 +206,18 @@ impl Track {
     pub fn clip_at(&self, frame: usize) -> Option<usize> {
         let i = self.clips.partition_point(|c| c.end() <= frame);
         self.clips.get(i).filter(|c| c.start <= frame).map(|_| i)
+    }
+    pub fn contiguous_range_at(&self, frame: usize) -> Option<std::ops::Range<usize>> {
+        let hit = self.clip_at(frame)?;
+        let mut first = hit;
+        let mut last = hit;
+        while first > 0 && self.clips[first - 1].end() == self.clips[first].start {
+            first -= 1;
+        }
+        while last + 1 < self.clips.len() && self.clips[last].end() == self.clips[last + 1].start {
+            last += 1;
+        }
+        Some(self.clips[first].start..self.clips[last].end())
     }
     pub fn cut_at(&self, frame: usize) -> Option<usize> {
         self.clip_at(frame).filter(|&i| self.clips[i].start < frame)
@@ -173,6 +242,59 @@ impl Track {
 }
 
 impl Clip {
+    fn piece_at(&self, source: usize) -> usize {
+        self.pieces.partition_point(|p| p.start <= source) - 1
+    }
+
+    fn sample(&self, local: usize) -> Frame {
+        let source = self.offset + local;
+        let piece = &self.pieces[self.piece_at(source)];
+        piece.data.samples[piece.offset + (source - piece.start)]
+    }
+
+    fn replace_audio(&mut self, local: std::ops::Range<usize>, data: Arc<WaveData>, offset: usize) {
+        let start = self.offset + local.start;
+        let end = self.offset + local.end;
+        let tail = (local.end < self.len).then(|| {
+            let p = &self.pieces[self.piece_at(end)];
+            Piece {
+                start: end,
+                offset: p.offset + (end - p.start),
+                data: p.data.clone(),
+            }
+        });
+        let pieces = Arc::make_mut(&mut self.pieces);
+        let from = pieces.partition_point(|p| p.start < start);
+        let to = pieces.partition_point(|p| p.start <= end);
+        pieces.splice(
+            from..to,
+            [Piece {
+                start,
+                offset,
+                data,
+            }]
+            .into_iter()
+            .chain(tail),
+        );
+    }
+
+    pub fn fade_len(&self) -> usize {
+        self.fade.as_ref().map_or(0, |fade| {
+            (self.offset + self.len).saturating_sub(fade.start.max(self.offset))
+        })
+    }
+    pub fn set_fade_len(&mut self, frames: usize) {
+        let end = self.offset + self.len;
+        self.fade = (frames > 0).then(|| end - frames.min(self.len)..end);
+    }
+    pub fn fade_gain(&self, frame: usize) -> f32 {
+        let Some(fade) = &self.fade else { return 1. };
+        let source = self.offset + frame;
+        if source < fade.start {
+            return 1.;
+        }
+        (fade.end - 1).saturating_sub(source) as f32 / (fade.len() - 1).max(1) as f32
+    }
     pub fn end(&self) -> usize {
         self.start + self.len
     }
@@ -193,11 +315,39 @@ impl Clip {
     }
     pub fn peak(&self, first: usize, last: usize) -> f32 {
         let start = self.offset + first.min(self.len - 1);
-        let end = self.offset + last.min(self.len);
+        let end = (self.offset + last.min(self.len)).max(start + 1);
+        let mut peak = 0f32;
+        for (index, piece) in self.pieces.iter().enumerate().skip(self.piece_at(start)) {
+            if piece.start >= end {
+                break;
+            }
+            let next = self.pieces.get(index + 1).map_or(end, |p| p.start.min(end));
+            let from = piece.offset + (start.max(piece.start) - piece.start);
+            let to = piece.offset + (next - piece.start);
+            peak = peak.max(piece.data.peak(from, to));
+        }
+        peak
+    }
+}
+
+impl WaveData {
+    fn new(samples: Samples, base_peaks: Vec<f32>) -> Self {
+        let mut peaks = vec![base_peaks];
+        // Bound waveform work by the number of visible bars even on long takes.
+        while let Some(level) = peaks.last().filter(|level| level.len() > 8) {
+            let next = level
+                .chunks(8)
+                .map(|chunk| chunk.iter().copied().fold(0., f32::max))
+                .collect();
+            peaks.push(next);
+        }
+        Self { samples, peaks }
+    }
+
+    fn peak(&self, start: usize, end: usize) -> f32 {
         if end.saturating_sub(start) < BLOCK {
-            return self.samples[start..end.max(start + 1)]
-                .iter()
-                .flatten()
+            return (start..end.max(start + 1))
+                .flat_map(|i| self.samples[i])
                 .fold(0f32, |v, x| v.max(x.abs()));
         }
         let mut size = BLOCK;
@@ -222,6 +372,58 @@ impl Project {
     pub fn len(&self) -> usize {
         self.tracks.iter().map(Track::end).max().unwrap_or(0)
     }
+    /// Find a legal start and insertion index, snapping either edge to another clip.
+    pub fn drag_placement(
+        &self,
+        source: usize,
+        index: usize,
+        destination: usize,
+        desired: usize,
+        tolerance: usize,
+    ) -> Option<(usize, usize)> {
+        let track = &self.tracks[destination];
+        let len = self.tracks[source].clips[index].len;
+        let (min, max) = if source == destination {
+            track.move_bounds(index)
+        } else {
+            (0, usize::MAX - len)
+        };
+        let desired = desired.clamp(min, max);
+        let slot_at = |start: usize| {
+            if source == destination {
+                return Some(index);
+            }
+            let slot = track.clips.partition_point(|clip| clip.end() <= start);
+            track
+                .clips
+                .get(slot)
+                .is_none_or(|next| start + len <= next.start)
+                .then_some(slot)
+        };
+        let mut nearest = None;
+        for (lane, other) in self.tracks.iter().enumerate() {
+            for (i, clip) in other.clips.iter().enumerate() {
+                if (lane, i) == (source, index) {
+                    continue;
+                }
+                for edge in [clip.start, clip.end()] {
+                    for start in [Some(edge), edge.checked_sub(len)].into_iter().flatten() {
+                        let distance = desired.abs_diff(start);
+                        if distance <= tolerance
+                            && (min..=max).contains(&start)
+                            && nearest.is_none_or(|(best, _, _)| distance < best)
+                            && let Some(slot) = slot_at(start)
+                        {
+                            nearest = Some((distance, start, slot));
+                        }
+                    }
+                }
+            }
+        }
+        nearest
+            .map(|(_, start, slot)| (start, slot))
+            .or_else(|| slot_at(desired).map(|slot| (desired, slot)))
+    }
     pub fn add(&mut self, track: Track, format: Format, target: Option<usize>) -> usize {
         if self.len() == 0 {
             self.format = format;
@@ -243,24 +445,32 @@ impl Project {
             if t.muted || (solo && !t.solo) {
                 0.
             } else {
-                10f32.powf(t.gain_db as f32 / 20.)
+                t.gain()
             }
         })
     }
     pub fn mix(&self) -> Mix {
-        Mix(self.tracks.iter().cloned().zip(self.gains()).collect())
+        Mix {
+            rate: self.format.rate,
+            tracks: self.tracks.iter().cloned().zip(self.gains()).collect(),
+        }
     }
 }
-pub struct Mix(Vec<(Track, f32)>);
+pub struct Mix {
+    rate: u32,
+    tracks: Vec<(Track, f32)>,
+}
 impl Mix {
     pub fn frame(&self, at: usize) -> Frame {
         let mut sum = [0.; 2];
-        for (t, gain) in &self.0 {
+        for (t, gain) in &self.tracks {
             if *gain != 0.
                 && let Some(i) = t.clip_at(at)
             {
                 let clip = &t.clips[i];
-                let s = clip.samples[clip.offset + at - clip.start];
+                let local = at - clip.start;
+                let s = clip.sample(local);
+                let gain = *gain * clip.fade_gain(local);
                 sum[0] += s[0] * gain;
                 sum[1] += s[1] * gain;
             }
@@ -304,28 +514,51 @@ impl Playback {
         }
     }
     pub fn start(project: &Project, at: usize) -> Result<Self> {
+        Self::start_range(project, at..project.len())
+    }
+
+    pub fn start_range(project: &Project, range: std::ops::Range<usize>) -> Result<Self> {
+        Self::start_mix(project.mix(), range)
+    }
+
+    pub fn preview(
+        track: &Track,
+        subtract: Option<&Track>,
+        rate: u32,
+        range: std::ops::Range<usize>,
+    ) -> Result<Self> {
+        let gain = track.gain();
+        let mut tracks = vec![(track.clone(), gain)];
+        if let Some(original) = subtract {
+            tracks.push((original.clone(), -gain));
+        }
+        Self::start_mix(Mix { tracks, rate }, range)
+    }
+
+    fn start_mix(mix: Mix, range: std::ops::Range<usize>) -> Result<Self> {
         let (lifetime, stop) = mpsc::channel();
         let (tx, errors) = mpsc::channel();
-        let cursor = Arc::new(AtomicUsize::new(at));
+        let cursor = Arc::new(AtomicUsize::new(range.start));
         let position = cursor.clone();
-        let gains: Arc<[AtomicU32]> = project
-            .gains()
-            .map(|g| AtomicU32::new(g.to_bits()))
+        let gains: Arc<[AtomicU32]> = mix
+            .tracks
+            .iter()
+            .map(|(_, g)| AtomicU32::new(g.to_bits()))
             .collect();
         let levels = gains.clone();
-        let project = project.clone();
         // Opening and dropping a WASAPI stream can wait on a driver.
         std::thread::Builder::new()
             .name("playback".into())
             .spawn(move || {
-                let result =
-                    Self::connect(&project, position, levels, tx.clone()).and_then(|stream| {
+                let result = Self::connect(mix, range.end, position, levels, tx.clone()).and_then(
+                    |stream| {
                         if matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty)) {
                             stream.play()?;
                             let _ = stop.recv();
                         }
                         Ok(())
-                    });
+                    },
+                );
                 if let Err(e) = result {
                     let _ = tx.send(e);
                 }
@@ -338,45 +571,49 @@ impl Playback {
         })
     }
     fn connect(
-        project: &Project,
+        mix: Mix,
+        end: usize,
         position: Arc<AtomicUsize>,
         levels: Arc<[AtomicU32]>,
         tx: mpsc::Sender<anyhow::Error>,
     ) -> Result<cpal::Stream> {
         let (device, config) = output_device()?;
         match config.sample_format() {
-            SampleFormat::F32 => Self::open::<f32>(device, config, project, position, levels, tx),
-            SampleFormat::I16 => Self::open::<i16>(device, config, project, position, levels, tx),
-            SampleFormat::I32 => Self::open::<i32>(device, config, project, position, levels, tx),
-            SampleFormat::U16 => Self::open::<u16>(device, config, project, position, levels, tx),
+            SampleFormat::F32 => Self::open::<f32>(device, config, mix, end, position, levels, tx),
+            SampleFormat::I16 => Self::open::<i16>(device, config, mix, end, position, levels, tx),
+            SampleFormat::I32 => Self::open::<i32>(device, config, mix, end, position, levels, tx),
+            SampleFormat::U16 => Self::open::<u16>(device, config, mix, end, position, levels, tx),
             f => anyhow::bail!("Формат выхода {f} не поддерживается"),
         }
     }
     fn open<T: SizedSample + FromSample<f32>>(
         device: cpal::Device,
         config: cpal::SupportedStreamConfig,
-        project: &Project,
+        mut mix: Mix,
+        end: usize,
         position: Arc<AtomicUsize>,
         levels: Arc<[AtomicU32]>,
         tx: mpsc::Sender<anyhow::Error>,
     ) -> Result<cpal::Stream> {
         let channels = config.channels() as usize;
-        let step = project.format.rate as f64 / config.sample_rate() as f64;
-        let mut mix = project.mix();
+        let step = mix.rate as f64 / config.sample_rate() as f64;
         let mut pos = position.load(Ordering::Relaxed) as f64;
-        let end = project.len();
         let stream = device.build_output_stream(
             config.into(),
             move |buf: &mut [T], _| {
-                for ((_, gain), level) in mix.0.iter_mut().zip(levels.iter()) {
+                for ((_, gain), level) in mix.tracks.iter_mut().zip(levels.iter()) {
                     *gain = f32::from_bits(level.load(Ordering::Relaxed));
                 }
                 for out in buf.chunks_exact_mut(channels) {
                     let i = pos as usize;
-                    let mut s = mix.frame(i);
+                    let mut s = if i < end { mix.frame(i) } else { [0.; 2] };
                     let fract = pos.fract() as f32;
-                    if fract != 0. {
-                        let next = mix.frame(i + 1);
+                    if fract != 0. && i < end {
+                        let next = if i + 1 < end {
+                            mix.frame(i + 1)
+                        } else {
+                            [0.; 2]
+                        };
                         for c in 0..2 {
                             s[c] += fract * (next[c] - s[c]);
                         }
@@ -409,6 +646,8 @@ impl Playback {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    use anyhow::ensure;
 
     #[cfg(windows)]
     #[test]
@@ -430,6 +669,25 @@ mod tests {
                     ensure!(Instant::now() < deadline, "Playback cursor stalled");
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn contiguous_selection_crosses_cuts_and_stops_at_one_frame_gaps() -> Result<()> {
+        let mut track = Track::new("Take".into(), vec![[0.; 2]; 12])?;
+        for cut in [2, 4, 6, 8, 10] {
+            track.split(cut);
+        }
+        track.clips[0].trim_end(1);
+        track.move_clip(5, 11);
+        for frame in 2..10 {
+            assert_eq!(track.contiguous_range_at(frame), Some(2..10));
+        }
+        assert_eq!(track.contiguous_range_at(0), Some(0..1));
+        assert_eq!(track.contiguous_range_at(11), Some(11..13));
+        for frame in [1, 10, 13] {
+            assert_eq!(track.contiguous_range_at(frame), None);
         }
         Ok(())
     }
@@ -458,6 +716,47 @@ mod tests {
         for at in 0..=8 {
             assert_eq!(after.frame(at), before.frame(at));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn fade_reaches_silence_and_survives_splitting_and_moving() -> Result<()> {
+        let mut project = Project::default();
+        let mut track = Track::new("Take".into(), vec![[1., -1.]; 6])?;
+        track.clips[0].set_fade_len(3);
+        track.split(4);
+        track.move_clip(1, 8);
+        project.add(track, Format::default(), None);
+        let mix = project.mix();
+        assert_eq!(mix.frame(2), [1., -1.]);
+        assert_eq!(mix.frame(3), [1., -1.]);
+        assert_eq!(mix.frame(8), [0.5, -0.5]);
+        assert_eq!(mix.frame(9), [0.; 2]);
+        project.tracks[0].clips[1].set_fade_len(0);
+        assert_eq!(project.mix().frame(9), [1., -1.]);
+        Ok(())
+    }
+
+    #[test]
+    fn dragging_snaps_both_edges_and_only_uses_free_space() -> Result<()> {
+        let moving = Track::new("Moving".into(), vec![[0.; 2]; 10])?;
+        let mut other = Track::new("Other".into(), vec![[0.; 2]; 20])?;
+        other.split(10);
+        other.move_clip(1, 50);
+        other.move_clip(0, 20);
+        let project = Project {
+            tracks: vec![moving, other, Track::default()],
+            ..Project::default()
+        };
+        // The moving clip is ten frames long. The other lane contains 20..30 and 50..60.
+        assert_eq!(project.drag_placement(0, 0, 0, 19, 2), Some((20, 0)));
+        assert_eq!(project.drag_placement(0, 0, 0, 11, 2), Some((10, 0)));
+        assert_eq!(project.drag_placement(0, 0, 0, 1, 2), Some((1, 0)));
+        assert_eq!(project.drag_placement(0, 0, 1, 29, 2), Some((30, 1)));
+        assert_eq!(project.drag_placement(0, 0, 1, 41, 2), Some((40, 1)));
+        assert_eq!(project.drag_placement(0, 0, 1, 35, 2), Some((35, 1)));
+        assert_eq!(project.drag_placement(0, 0, 1, 22, 2), None);
+        assert_eq!(project.drag_placement(0, 0, 2, 0, 2), Some((0, 0)));
         Ok(())
     }
 
@@ -535,7 +834,14 @@ mod tests {
         for (from, to) in [(44100, 48000), (32000, 48000), (48000, 44100)] {
             let mut source = vec![[0.; 2]; from as usize];
             source[from as usize / 2][0] = 1.;
-            let out = resample(source, from, to).unwrap();
+            let mut writer = TrackWriter::new(from, to, 32).unwrap();
+            for frame in source {
+                writer.push(frame).unwrap();
+            }
+            let track = writer.finish("take".into()).unwrap();
+            let out = (0..track.end())
+                .map(|i| track.clips[0].sample(i))
+                .collect::<Vec<_>>();
             assert_eq!(out.len(), to as usize);
             let (peak, frame) = out
                 .iter()

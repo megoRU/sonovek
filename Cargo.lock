@@ -5585,9 +5585,10 @@ dependencies = [
 
 [[package]]
 name = "sonovek"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
+ "bytemuck",
  "cpal",
  "dioxus-cli-config",
  "dioxus-devtools-types",
@@ -5598,10 +5599,15 @@ dependencies = [
  "gpui-updater-core",
  "gpui_platform",
  "image",
+ "memmap2",
+ "objc2-audio-toolbox",
+ "objc2-core-audio-types",
+ "objc2-core-foundation",
  "quote",
  "raw-window-handle",
  "resvg",
  "rubato",
+ "rustfft",
  "serde_json",
  "subsecond",
  "syn 3.0.10",

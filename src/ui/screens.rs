@@ -1,8 +1,8 @@
 use super::*;
 
-fn option(
+pub(super) fn option(
     cx: &Context<Studio>,
-    id: &'static str,
+    id: impl Into<ElementId>,
     cmd: Cmd,
     text: impl Into<SharedString>,
     selected: bool,
@@ -27,7 +27,7 @@ fn option(
             .child(bold(text, 13., TEXT).text_color(active.interpolate(rgb(TEXT), rgb(0xff9d91))))
     })
 }
-fn field(name: &'static str) -> Div {
+pub(super) fn field(name: &'static str) -> Div {
     row()
         .gap_2()
         .child(label(name, 14., DIM).w(px(170.)).flex_none())
@@ -392,12 +392,6 @@ impl Studio {
             .session
             .as_ref()
             .is_some_and(|s| s.control.pause.load(Relaxed));
-        let level = self.levels.back().copied().unwrap_or(0.);
-        let db = if paused || level < 0.00001 {
-            "−∞ dBFS".into()
-        } else {
-            format!("{:.1} dBFS", 20. * level.log10())
-        };
         let color = if paused { DIM } else { ROSE };
         col().size_full().items_center().justify_center().child(
             col()
@@ -441,7 +435,7 @@ impl Studio {
                             0,
                         )),
                 )
-                .child(label(clock(self.elapsed), 60., TEXT).font_family("Consolas"))
+                .child(label(clock(self.elapsed), 60., TEXT).font_family(MONO_FONT))
                 .child(
                     col()
                         .w_full()
@@ -458,8 +452,7 @@ impl Studio {
                                         .flex_1()
                                         .truncate(),
                                 )
-                                .when(self.raw, |e| e.child(bold("RAW", 12., MINT)))
-                                .child(label(db, 14., color)),
+                                .when(self.raw, |e| e.child(bold("RAW", 12., MINT))),
                         )
                         .child({
                             let levels = self.levels.clone();
@@ -475,6 +468,19 @@ impl Studio {
                     row()
                         .mt_2()
                         .gap_3()
+                        .child(
+                            button(
+                                cx,
+                                "cancel-recording",
+                                Cmd::CancelRecording,
+                                "x",
+                                "Отменить",
+                                PANEL,
+                                true,
+                            )
+                            .h(px(46.))
+                            .w(px(160.)),
+                        )
                         .child(
                             button(
                                 cx,

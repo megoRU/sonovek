@@ -18,7 +18,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     fs::write(out.join("sonovek.png"), render(&logo, 128, 128)?)?;
 
-    if env::var("CARGO_CFG_TARGET_OS")? == "windows" {
+    let target_os = env::var("CARGO_CFG_TARGET_OS")?;
+    if target_os == "macos" && env::var("PROFILE").as_deref() == Ok("release") {
+        println!("cargo:rerun-if-changed=installer/macos-background.svg");
+        let background = usvg::Tree::from_str(
+            include_str!("installer/macos-background.svg"),
+            &Default::default(),
+        )?;
+        let size = background.size().to_int_size();
+        for (scale, suffix) in [(1, ""), (2, "@2x")] {
+            fs::write(
+                out.join(format!("background{suffix}.png")),
+                render(&background, size.width() * scale, size.height() * scale)?,
+            )?;
+        }
+        fs::write(out.join("sonovek-1024.png"), render(&logo, 1024, 1024)?)?;
+    }
+
+    if target_os == "windows" {
         println!("cargo:rerun-if-changed=assets/sonovek.rc");
         let mut frames = Vec::new();
         for size in [16, 20, 24, 32, 40, 48, 64, 96, 128, 256] {

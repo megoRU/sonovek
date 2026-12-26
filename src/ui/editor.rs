@@ -1,9 +1,19 @@
 use super::*;
 const LABEL: f32 = 246.;
+const SNAP_DISTANCE: f64 = 6.;
 
 #[derive(Clone, Copy)]
 pub(super) enum Drag {
+    Range {
+        anchor: usize,
+    },
     Seek {
+        resume: bool,
+    },
+    Fade {
+        down: f32,
+        initial: usize,
+        moved: bool,
         resume: bool,
     },
     Clip {
@@ -22,6 +32,7 @@ fn waveform(
     cursor: usize,
     selected: AnimationPhase,
     active_clip: usize,
+    selection: Option<std::ops::Range<usize>>,
 ) -> impl IntoElement {
     canvas(
         |_, _, _| (),
@@ -51,10 +62,15 @@ fn waveform(
                     color.opacity(0.12 + active * 0.12),
                 );
                 b.rect(left, 9., width.min(2.8), h - 18., 1.4, color);
+                let fade_width = x(clip.fade_len()).min(width);
+                b.rect(left + width - fade_width, 10., fade_width, 2., 1., color);
                 b.rect(left, h / 2., width, 1., 0., color.opacity(0.44));
                 let bars = (width / 2.5).max(1.) as usize;
                 for i in 0..bars {
-                    let level = clip.peak(i * clip.len / bars, (i + 1) * clip.len / bars) * gain;
+                    let first = i * clip.len / bars;
+                    let last = (i + 1) * clip.len / bars;
+                    let level =
+                        clip.peak(first, last) * clip.fade_gain(first + (last - first) / 2) * gain;
                     let height = 1. + level.min(1.) * (h - 33.);
                     b.rect(
                         left + i as f32 * width / bars as f32,
@@ -64,6 +80,21 @@ fn waveform(
                         0.8,
                         if level > 1. { rgb(ROSE) } else { color },
                     );
+                }
+            }
+            if let Some(range) = &selection {
+                let left = x(range.start);
+                let right = x(range.end);
+                b.rect(
+                    left,
+                    0.,
+                    (right - left).max(1.),
+                    h,
+                    0.,
+                    rgb(MINT).opacity(0.20),
+                );
+                for edge in [left, right] {
+                    b.rect(edge, 0., 1.5, h, 0., rgb(MINT));
                 }
             }
             b.rect(x(cursor).min(w - 2.), 0., 1.5, h, 0., rgb(TEXT));
@@ -93,25 +124,41 @@ impl Studio {
         }
     }
 
-    fn begin_drag(&mut self, position: Pixels, lane: Option<usize>, cx: &mut Context<Self>) {
+    fn begin_drag(&mut self, event: &MouseDownEvent, lane: Option<usize>, cx: &mut Context<Self>) {
         if self.busy.is_some() || self.dialog.is_some() {
             return;
         }
+        let position = event.position.x;
         let bounds = self.timeline.get();
         let width = bounds.size.width.as_f32();
         let span = self.span();
         let x = (position - bounds.origin.x).as_f32();
-        let on_cursor = (x - self.cursor as f32 * width / span as f32).abs() <= 6.;
         let resume = self.player.take().is_some();
         if let Some(i) = lane {
             self.select_track(i);
         }
-        self.seek(position);
+        let hit = frame_at(x, width, span);
+        self.note = None;
+        if let Some(i) = lane
+            && event.click_count == 2
+        {
+            self.seek(position);
+            self.effects.selection = self.project.tracks[i].contiguous_range_at(hit);
+            self.dragging = None;
+            cx.notify();
+            return;
+        }
+        self.effects.selection = None;
         self.dragging = Some(
-            if lane.is_some()
-                && !on_cursor
-                && let Some(i) = self.project.tracks[self.selected].clip_at(self.cursor)
+            if lane.is_some() && (event.modifiers.shift || self.effects.select_mode) {
+                self.seek(position);
+                Drag::Range {
+                    anchor: self.cursor,
+                }
+            } else if lane.is_some()
+                && let Some(i) = self.project.tracks[self.selected].clip_at(hit)
             {
+                self.clip = i;
                 Drag::Clip {
                     down: position.as_f32(),
                     start: self.project.tracks[self.selected].clips[i].start,
@@ -120,6 +167,7 @@ impl Studio {
                     resume,
                 }
             } else {
+                self.seek(position);
                 Drag::Seek { resume }
             },
         );
@@ -133,38 +181,106 @@ impl Studio {
             return;
         }
         match drag {
+            Drag::Range { anchor } => self.extend_selection(anchor, e.position.x),
             Drag::Seek { .. } => self.seek(e.position.x),
-            Drag::Clip {
+            Drag::Fade {
+                down,
+                initial,
+                moved,
+                resume,
+            } => {
+                let width = self.timeline.get().size.width.as_f32().max(1.);
+                let delta = (down - e.position.x.as_f32()) * self.span() as f32 / width;
+                let clip = &self.project.tracks[self.selected].clips[self.clip];
+                let length = initial
+                    .saturating_add_signed(delta.round() as isize)
+                    .min(clip.len);
+                if length != clip.fade_len() {
+                    if !moved {
+                        self.checkpoint("Затухание клипа");
+                        self.dragging = Some(Drag::Fade {
+                            down,
+                            initial,
+                            moved: true,
+                            resume,
+                        });
+                    }
+                    self.project.tracks[self.selected].clips[self.clip].set_fade_len(length);
+                }
+            }
+            Drag::Clip { .. } => self.drag_clip(e.position),
+        }
+        cx.notify();
+    }
+
+    fn drag_clip(&mut self, position: Point<Pixels>) {
+        let Some(Drag::Clip {
+            down,
+            start,
+            span,
+            moved,
+            ..
+        }) = self.dragging
+        else {
+            return;
+        };
+        let timeline = self.timeline.get();
+        let mut destination = self.selected;
+        if self.scroll.bounds().contains(&position)
+            && position.x >= timeline.left()
+            && position.x <= timeline.right()
+        {
+            let y = position.y - self.scroll.offset().y;
+            if let Some(lane) = (self.scroll.top_item()..=self.scroll.bottom_item()).find(|&i| {
+                self.scroll
+                    .bounds_for_item(i)
+                    .is_some_and(|b| y >= b.top() && y < b.bottom())
+            }) {
+                destination = lane;
+            }
+        }
+        let delta = position.x.as_f32() - down;
+        if !moved && destination == self.selected && delta.abs() < 3. {
+            return;
+        }
+        let scale = span as f64 / f64::from(timeline.size.width.as_f32().max(1.));
+        let desired = start
+            .saturating_add_signed((f64::from(delta) * scale).round() as isize)
+            .min(span - 1);
+        let Some((target, slot)) = self.project.drag_placement(
+            self.selected,
+            self.clip,
+            destination,
+            desired,
+            (SNAP_DISTANCE * scale).floor() as usize,
+        ) else {
+            return;
+        };
+        if destination == self.selected
+            && target == self.project.tracks[self.selected].clips[self.clip].start
+        {
+            return;
+        }
+        if !moved {
+            self.checkpoint("Перемещение клипа");
+            self.dragging = Some(Drag::Clip {
                 down,
                 start,
                 span,
-                moved,
-                ..
-            } => {
-                let delta = e.position.x.as_f32() - down;
-                let offset = delta * span as f32 / self.timeline.get().size.width.as_f32().max(1.);
-                let target = start
-                    .saturating_add_signed(offset.round() as isize)
-                    .min(span - 1);
-                if !moved {
-                    let (min, max) = self.project.tracks[self.selected].move_bounds(self.clip);
-                    if delta.abs() < 3. || target.clamp(min, max) == start {
-                        return;
-                    }
-                    self.checkpoint();
-                    self.dragging = Some(Drag::Clip {
-                        down,
-                        start,
-                        span,
-                        moved: true,
-                        resume: false,
-                    });
-                }
-                self.project.tracks[self.selected].move_clip(self.clip, target);
-                self.cursor = self.cursor.min(self.project.len());
-            }
+                moved: true,
+                resume: false,
+            });
         }
-        cx.notify();
+        if destination != self.selected {
+            let mut clip = self.project.tracks[self.selected].clips.remove(self.clip);
+            clip.start = target;
+            self.project.tracks[destination].clips.insert(slot, clip);
+            self.selected = destination;
+            self.clip = slot;
+        } else {
+            self.project.tracks[destination].clips[slot].start = target;
+        }
+        self.cursor = self.cursor.min(self.project.len());
     }
 
     fn finish_drag(&mut self, cx: &mut Context<Self>) {
@@ -172,7 +288,8 @@ impl Studio {
             return;
         };
         let resume = match drag {
-            Drag::Seek { resume } | Drag::Clip { resume, .. } => resume,
+            Drag::Range { .. } => false,
+            Drag::Seek { resume } | Drag::Clip { resume, .. } | Drag::Fade { resume, .. } => resume,
         };
         if resume && self.cursor < self.project.len() {
             self.play();
@@ -181,10 +298,25 @@ impl Studio {
     }
 
     fn release(&mut self, e: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.dragging, Some(Drag::Seek { .. })) {
+        if matches!(self.dragging, Some(Drag::Clip { .. })) {
+            self.drag_clip(e.position);
+        }
+        if let Some(Drag::Range { anchor }) = self.dragging {
+            self.extend_selection(anchor, e.position.x);
+        }
+        if matches!(
+            self.dragging,
+            Some(Drag::Seek { .. } | Drag::Clip { moved: false, .. })
+        ) {
             self.seek(e.position.x);
         }
         self.finish_drag(cx);
+    }
+
+    fn extend_selection(&mut self, anchor: usize, position: Pixels) {
+        self.seek(position);
+        let range = anchor.min(self.cursor)..anchor.max(self.cursor);
+        self.effects.selection = (!range.is_empty()).then_some(range);
     }
     fn ruler(&self, cx: &Context<Self>) -> Div {
         let span = self.span();
@@ -251,20 +383,15 @@ impl Studio {
                         .size_full(),
                     )
                     .children((0..6).map(|i| {
-                        let time = clock(length * i as f64 / 6.);
-                        label(
-                            time[..if length < 60. { 8 } else { 5 }].to_owned(),
-                            11.,
-                            DIM,
-                        )
-                        .font_family("Consolas")
-                        .flex_1()
-                        .pl_1()
+                        let mut time = clock(length * i as f64 / 6.);
+                        // Keep hundredths for short takes and whole seconds otherwise.
+                        time.truncate(time.len() - if length < 60. { 1 } else { 4 });
+                        label(time, 11., DIM).font_family(MONO_FONT).flex_1().pl_1()
                     }))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|s, e: &MouseDownEvent, _, cx| {
-                            s.begin_drag(e.position.x, None, cx);
+                            s.begin_drag(e, None, cx);
                         }),
                     ),
                 true,
@@ -278,6 +405,11 @@ impl Studio {
         let muted = t.muted || (solo && !t.solo);
         let track = t.clone();
         let active_clip = self.clip;
+        let selection = if selected {
+            self.effects.selection.clone()
+        } else {
+            None
+        };
         let cursor = self.cursor;
         let span = self.span();
         let controls = col()
@@ -308,6 +440,18 @@ impl Studio {
                 false,
                 |el, hover, _| el.bg(rgb(TEXT).opacity(0.055 * hover.0)).rounded_md(),
             ))
+            .child(
+                button(
+                    cx,
+                    ("delete-track", i),
+                    Cmd::DeleteTrack(i),
+                    "trash",
+                    "Удалить дорожку",
+                    PANEL,
+                    true,
+                )
+                .h(px(23.)),
+            )
             .child(
                 row()
                     .gap(px(5.))
@@ -396,7 +540,7 @@ impl Studio {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |s, e: &MouseDownEvent, _, cx| {
-                        s.begin_drag(e.position.x, Some(i), cx);
+                        s.begin_drag(e, Some(i), cx);
                     }),
                 ),
             true,
@@ -409,44 +553,132 @@ impl Studio {
                         spring(muted),
                         move |el, quiet| {
                             let wave = quiet.interpolate(rgb(color), rgb(0x626677));
-                            el.child(waveform(track, wave, span, cursor, active, active_clip))
+                            el.child(waveform(
+                                track,
+                                wave,
+                                span,
+                                cursor,
+                                active,
+                                active_clip,
+                                selection,
+                            ))
                         },
                     ))
             },
         );
-        let content =
-            row()
-                .relative()
-                .flex_1()
-                .h_full()
-                .child(wave)
-                .when(t.clips.is_empty(), |el| {
-                    el.child(
-                        row()
-                            .absolute()
-                            .right_4()
-                            .gap_2()
-                            .occlude()
-                            .child(button(
-                                cx,
-                                ("import-track", i),
-                                Cmd::ImportInto(i),
-                                "folder-open",
-                                "Добавить WAV",
-                                PANEL,
-                                true,
-                            ))
-                            .child(button(
-                                cx,
-                                ("record-track", i),
-                                Cmd::RecordInto(i),
-                                "mic",
-                                "Записать",
-                                ROSE,
-                                true,
-                            )),
+        let content = row()
+            .relative()
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+                    if s.busy.is_some() || s.dialog.is_some() || s.selected != i {
+                        return;
+                    }
+                    let bounds = s.timeline.get();
+                    let hit = frame_at(
+                        (e.position.x - bounds.origin.x).as_f32(),
+                        bounds.size.width.as_f32(),
+                        s.span(),
+                    );
+                    if let Some(range) = &s.effects.selection
+                        && (range.start..=range.end).contains(&hit)
+                        && s.project.tracks[i]
+                            .clips
+                            .iter()
+                            .any(|clip| clip.start < range.end && clip.end() > range.start)
+                    {
+                        let size = w.viewport_size();
+                        s.effects.menu = Some(point(
+                            e.position.x.min((size.width - px(252.)).max(px(0.))),
+                            e.position.y.min((size.height - px(224.)).max(px(0.))),
+                        ));
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }),
+            )
+            .flex_1()
+            .h_full()
+            .child(wave)
+            .children(t.clips.iter().enumerate().map(|(index, clip)| {
+                let handle = div()
+                    .id(("fade-out", index))
+                    .w(px(20.))
+                    .max_w_full()
+                    .flex_none()
+                    .h(px(18.))
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.))
+                    .bg(rgb(PANEL))
+                    .cursor_col_resize()
+                    .child(icon("arrow-left", 14., TEXT))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                            if s.busy.is_some() || s.dialog.is_some() {
+                                return;
+                            }
+                            if e.click_count == 2 || e.modifiers.shift || s.effects.select_mode {
+                                s.begin_drag(e, Some(i), cx);
+                                cx.stop_propagation();
+                                return;
+                            }
+                            s.select_track(i);
+                            s.effects.selection = None;
+                            s.clip = index;
+                            s.dragging = Some(Drag::Fade {
+                                down: e.position.x.as_f32(),
+                                initial: s.project.tracks[i].clips[index].fade_len(),
+                                moved: false,
+                                resume: s.player.take().is_some(),
+                            });
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    );
+                row()
+                    .absolute()
+                    .top(px(9.))
+                    .left(relative(clip.start as f32 / span as f32))
+                    .w(relative(clip.len as f32 / span as f32))
+                    .justify_end()
+                    .child(handle)
+                    .child(
+                        div()
+                            .min_w_0()
+                            .w(relative(clip.fade_len() as f32 / clip.len.max(1) as f32)),
                     )
-                });
+            }))
+            .when(t.clips.is_empty(), |el| {
+                el.child(
+                    row()
+                        .absolute()
+                        .right_4()
+                        .gap_2()
+                        .occlude()
+                        .child(button(
+                            cx,
+                            ("import-track", i),
+                            Cmd::ImportInto(i),
+                            "folder-open",
+                            "Добавить аудио",
+                            PANEL,
+                            true,
+                        ))
+                        .child(button(
+                            cx,
+                            ("record-track", i),
+                            Cmd::RecordInto(i),
+                            "mic",
+                            "Записать",
+                            ROSE,
+                            true,
+                        )),
+                )
+            });
         enter(("track-in", i), lane.child(content), 0)
     }
     fn empty(&self, cx: &Context<Self>) -> Div {
@@ -465,7 +697,7 @@ impl Studio {
             )
             .child(bold("Добавьте первую дорожку", 23., TEXT))
             .child(label(
-                "Каждый выбранный WAV откроется на отдельной дорожке",
+                "Каждый выбранный аудиофайл откроется на отдельной дорожке",
                 14.,
                 DIM,
             ))
@@ -478,7 +710,7 @@ impl Studio {
                         "import",
                         Cmd::Open,
                         "folder-open",
-                        "Выбрать WAV",
+                        "Выбрать аудио",
                         MINT,
                         true,
                     ))
@@ -542,14 +774,23 @@ impl Studio {
             ))
             .child(
                 label(clock(self.cursor as f64 / rate), 20., TEXT)
-                    .font_family("Consolas")
+                    .font_family(MONO_FONT)
                     .ml_2(),
             )
             .child(
                 label(format!("/ {}", clock(p.len() as f64 / rate)), 13., DIM)
-                    .font_family("Consolas"),
+                    .font_family(MONO_FONT),
             )
             .child(gap())
+            .child(button(
+                cx,
+                "history",
+                Cmd::History,
+                "",
+                "История",
+                PANEL,
+                true,
+            ))
             .child(button(
                 cx,
                 "undo",
@@ -605,6 +846,19 @@ impl Studio {
             .border_t_1()
             .border_color(rgb(LINE))
             .bg(rgb(SURFACE))
+            .child(button(
+                cx,
+                "range-tool",
+                Cmd::SelectRange,
+                "",
+                "Выделение",
+                if self.effects.select_mode {
+                    MINT
+                } else {
+                    PANEL
+                },
+                has,
+            ))
             .child(label("Сдвиг", 13., DIM))
             .child(button(
                 cx,
@@ -639,7 +893,17 @@ impl Studio {
             .when(p.len() > 0, |e| {
                 e.child(label(p.format.description(), 13., MINT))
             });
-        let hint = "Тяните курсор по шкале или за линию   ·   Тяните волну для сдвига   ·   S — разделить   ·   Пробел — воспроизведение";
+        let hint = if let Some(range) = &self.effects.selection {
+            format!(
+                "{} — {}   ·   Правая кнопка по выделению — звуковые эффекты",
+                clock(range.start as f64 / rate),
+                clock(range.end as f64 / rate)
+            )
+        } else if self.effects.select_mode {
+            "Протяните по волне для выделения   ·   Двойной щелчок — выделить до разрывов".into()
+        } else {
+            "Перетащите клип вдоль или между дорожками   ·   Shift — выделение   ·   Двойной щелчок — до разрывов".into()
+        };
         col()
             .size_full()
             .child(tools)

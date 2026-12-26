@@ -1,7 +1,4 @@
-use crate::{
-    audio::{Format, Frame, MAX_FRAMES, Track, resample},
-    wav,
-};
+use crate::audio::{Format, Frame, Track, TrackWriter};
 use anyhow::{Result, ensure};
 use cpal::traits::{DeviceTrait, HostTrait};
 use std::{
@@ -11,6 +8,7 @@ use std::{
         mpsc,
     },
     thread,
+    time::Duration,
 };
 
 #[derive(Clone)]
@@ -26,7 +24,7 @@ pub fn inputs() -> Result<Vec<Input>> {
     let default = host.default_input_device().and_then(|d| d.id().ok());
     let mut list = Vec::new();
     for device in host.input_devices()? {
-        let (Ok(id), Ok(config)) = (device.id(), device.default_input_config()) else {
+        let Ok(id) = device.id() else {
             continue;
         };
         if list.iter().any(|d: &Input| d.id == id) {
@@ -37,13 +35,16 @@ pub fn inputs() -> Result<Vec<Input>> {
             .map(|d| d.name().to_owned())
             .unwrap_or_else(|_| id.to_string());
         #[cfg(windows)]
-        let raw = wasapi::has_raw(id.id()).unwrap_or(false);
+        let (stereo, raw) = wasapi::input_properties(id.id()).unwrap_or_default();
         #[cfg(not(windows))]
-        let raw = false;
+        let (stereo, raw) = match device.default_input_config() {
+            Ok(config) => (config.channels() >= 2, false),
+            Err(_) => continue,
+        };
         list.push(Input {
             id,
             name,
-            stereo: config.channels() >= 2,
+            stereo,
             raw,
         });
     }
@@ -58,6 +59,7 @@ pub fn inputs() -> Result<Vec<Input>> {
 pub enum Event {
     Level(f64, f32),
     Finished(Result<(Track, Option<String>)>),
+    Cancelled,
 }
 #[derive(Default)]
 pub struct Control {
@@ -66,7 +68,8 @@ pub struct Control {
 }
 pub struct Session {
     pub control: Arc<Control>,
-    pub events: mpsc::Receiver<Event>,
+    events: mpsc::Receiver<Event>,
+    discard: bool,
 }
 impl Drop for Session {
     fn drop(&mut self) {
@@ -77,50 +80,141 @@ impl Session {
     pub fn start(input: Input, format: Format, raw: bool, name: String) -> Self {
         let (tx, events) = mpsc::channel();
         let control = Arc::new(Control::default());
-        let mut sink = Sink {
-            control: control.clone(),
-            tx,
-            format,
-            frames: Vec::new(),
-            rate: 0,
-            peak: 0.,
-            last: 0,
-            warning: None,
-        };
+        let (blocks, rx) = mpsc::sync_channel(64);
+        let mut sink = Sink::new(control.clone(), tx.clone(), format, blocks);
         thread::spawn(move || {
-            #[cfg(windows)]
-            let result = wasapi::capture(&input, raw, &mut sink);
-            #[cfg(not(windows))]
-            let result = capture(&input, raw, &mut sink);
-            let result = sink.finish(result, name);
-            let _ = sink.tx.send(Event::Finished(result));
+            // Disk I/O and resampling must never hold a WASAPI capture buffer.
+            let writer = thread::spawn(move || write_take(rx, format, name));
+            let result = sink.record(|sink| capture(&input, raw, sink));
+            if !sink.frames.is_empty() {
+                let _ = sink.blocks.send((sink.rate, sink.frames));
+            }
+            drop(sink.blocks);
+            let take = writer
+                .join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("Поток записи прерван")));
+            let finished = match take {
+                Ok((track, warning)) => {
+                    if result.is_err() {
+                        sink.warning = Some("Запись прервалась. Полученный звук добавлен в проект. Проверьте микрофон.".into());
+                    }
+                    Ok((track, warning.or(sink.warning)))
+                }
+                Err(e) => Err(result.err().unwrap_or(e)),
+            };
+            let _ = tx.send(Event::Finished(finished));
         });
-        Self { control, events }
+        Self {
+            control,
+            events,
+            discard: false,
+        }
     }
+
+    pub fn cancel(&mut self) {
+        self.discard = true;
+        self.control.stop.store(true, Ordering::Relaxed);
+    }
+
+    pub fn next_event(&self) -> Option<Event> {
+        let event = match self.events.try_recv() {
+            Ok(event) => event,
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Event::Finished(Err(anyhow::anyhow!("Поток записи прерван")))
+            }
+        };
+        // A take can finish on the worker just before the user confirms cancellation.
+        Some(match event {
+            Event::Finished(_) if self.discard => Event::Cancelled,
+            event => event,
+        })
+    }
+}
+
+const PACKET: usize = 4096;
+type Packet = (u32, Vec<Frame>);
+
+fn write_take(
+    rx: mpsc::Receiver<Packet>,
+    format: Format,
+    name: String,
+) -> Result<(Track, Option<String>)> {
+    let (rate, first) = rx
+        .recv()
+        .map_err(|_| anyhow::anyhow!("Микрофон не передал данные"))?;
+    let mut writer = TrackWriter::new(rate, format.rate, format.bits)?;
+    let result = first
+        .into_iter()
+        .chain(rx.into_iter().flat_map(|(_, block)| block))
+        .try_for_each(|frame| writer.push(frame))
+        .and_then(|_| writer.flush());
+    let warning = result
+        .err()
+        .map(|e| format!("Запись остановлена. {e}. Полученная часть добавлена в проект."));
+    Ok((writer.into_track(name)?, warning))
 }
 
 struct Sink {
     control: Arc<Control>,
     tx: mpsc::Sender<Event>,
     format: Format,
+    blocks: mpsc::SyncSender<Packet>,
     frames: Vec<Frame>,
+    count: usize,
     rate: u32,
     peak: f32,
     last: usize,
     warning: Option<String>,
 }
 impl Sink {
+    fn new(
+        control: Arc<Control>,
+        tx: mpsc::Sender<Event>,
+        format: Format,
+        blocks: mpsc::SyncSender<Packet>,
+    ) -> Self {
+        Self {
+            control,
+            tx,
+            format,
+            blocks,
+            frames: Vec::with_capacity(PACKET),
+            count: 0,
+            rate: 0,
+            peak: 0.,
+            last: 0,
+            warning: None,
+        }
+    }
+
     fn active(&self) -> bool {
         !self.control.stop.load(Ordering::Relaxed)
     }
-    fn push(&mut self, frame: Frame) {
-        if self.control.pause.load(Ordering::Relaxed) {
-            return;
+    fn recording(&self) -> bool {
+        self.active() && !self.control.pause.load(Ordering::Relaxed)
+    }
+    fn record(&mut self, mut capture: impl FnMut(&mut Self) -> Result<()>) -> Result<()> {
+        while self.active() {
+            if self.control.pause.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(20));
+            } else {
+                // Each call owns the input stream only for this part of the take.
+                capture(self)?;
+            }
         }
-        let limit = MAX_FRAMES * self.rate as usize / self.rate.max(self.format.rate) as usize;
-        if self.frames.len() >= limit {
-            self.warning = Some("Достигнут предел длины дорожки".into());
-            self.control.stop.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+    fn set_rate(&mut self, rate: u32) -> Result<()> {
+        ensure!(
+            self.count == 0 || self.rate == rate,
+            "Изменилась частота микрофона"
+        );
+        self.rate = rate;
+        Ok(())
+    }
+    fn push(&mut self, frame: Frame) {
+        if !self.recording() {
             return;
         }
         let [l, r] = frame;
@@ -130,54 +224,45 @@ impl Sink {
             frame
         };
         self.frames.push(s);
+        self.count += 1;
+        if self.frames.len() == PACKET {
+            let block = std::mem::replace(&mut self.frames, Vec::with_capacity(PACKET));
+            if let Err(e) = self.blocks.try_send((self.rate, block)) {
+                if let mpsc::TrySendError::Full((_, block)) = e {
+                    self.frames = block;
+                    self.warning =
+                        Some("Запись остановлена. Диск не успевает сохранять звук.".into());
+                }
+                self.control.stop.store(true, Ordering::Relaxed);
+                return;
+            }
+        }
         self.peak = self.peak.max(s[0].abs()).max(s[1].abs());
-        if self.frames.len() - self.last >= self.rate as usize / 50 {
-            self.last = self.frames.len();
+        if self.count - self.last >= self.rate as usize / 50 {
+            self.last = self.count;
             let _ = self
                 .tx
                 .send(Event::Level(self.last as f64 / self.rate as f64, self.peak));
             self.peak = 0.;
         }
     }
-    fn finish(&mut self, result: Result<()>, name: String) -> Result<(Track, Option<String>)> {
-        if self.frames.is_empty() {
-            result?;
-            anyhow::bail!("Микрофон не передал данные");
-        }
-        if result.is_err() {
-            self.warning = Some(
-                "Запись прервалась. Полученный звук добавлен в проект. Проверьте микрофон.".into(),
-            );
-        }
-        let mut frames = resample(
-            std::mem::take(&mut self.frames),
-            self.rate,
-            self.format.rate,
-        )?;
-        let bits = self.format.bits;
-        if bits < 32 {
-            for s in frames.iter_mut().flatten() {
-                *s = wav::pcm(*s, bits) as f32 / (1u32 << (bits - 1)) as f32;
-            }
-        }
-        Ok((Track::new(name, frames)?, self.warning.take()))
-    }
 }
 
 #[cfg(windows)]
 #[path = "wasapi.rs"]
 mod wasapi;
+#[cfg(windows)]
+use wasapi::capture;
 
 #[cfg(not(windows))]
 fn capture(input: &Input, raw: bool, sink: &mut Sink) -> Result<()> {
     use cpal::{SampleFormat, traits::StreamTrait};
-    use std::time::Duration;
     ensure!(!raw, "RAW доступен только на Windows");
     let device = cpal::default_host()
         .device_by_id(&input.id)
         .ok_or_else(|| anyhow::anyhow!("Микрофон отключён"))?;
     let config = device.default_input_config()?;
-    sink.rate = config.sample_rate();
+    sink.set_rate(config.sample_rate())?;
     let channels = config.channels() as usize;
     let (tx, rx) = mpsc::sync_channel::<Result<Vec<Frame>>>(64);
     let errors = tx.clone();
@@ -208,7 +293,7 @@ fn capture(input: &Input, raw: bool, sink: &mut Sink) -> Result<()> {
         _ => anyhow::bail!("Неподдерживаемый формат микрофона"),
     };
     stream.play()?;
-    while sink.active() {
+    while sink.recording() {
         match rx.recv_timeout(Duration::from_millis(20)) {
             Ok(data) => {
                 for frame in data? {
@@ -220,4 +305,81 @@ fn capture(input: &Input, raw: bool, sink: &mut Sink) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::Project;
+
+    #[test]
+    fn cancellation_discards_even_an_already_finished_take() {
+        for paused in [false, true] {
+            let (tx, events) = mpsc::channel();
+            let mut session = Session {
+                control: Arc::default(),
+                events,
+                discard: false,
+            };
+            session.control.pause.store(paused, Ordering::Relaxed);
+            tx.send(Event::Finished(Ok((Track::default(), None))))
+                .unwrap();
+            session.cancel();
+            assert!(session.control.stop.load(Ordering::Relaxed));
+            assert!(matches!(session.next_event(), Some(Event::Cancelled)));
+        }
+    }
+
+    #[test]
+    fn paused_take_reopens_input_only_on_resume() -> Result<()> {
+        let control = Arc::new(Control::default());
+        let (segments, closed) = mpsc::channel();
+        let (tx, _events) = mpsc::channel();
+        let (blocks, _rx) = mpsc::sync_channel(1);
+        let mut sink = Sink::new(control.clone(), tx, Format::default(), blocks);
+        let worker = thread::spawn(move || {
+            sink.record(|sink| {
+                sink.set_rate(48_000)?;
+                sink.push([0.5; 2]);
+                sink.control.pause.store(true, Ordering::Relaxed);
+                segments.send(sink.count)?;
+                Ok(())
+            })?;
+            Ok::<_, anyhow::Error>(sink.frames)
+        });
+        assert_eq!(closed.recv_timeout(Duration::from_secs(2))?, 1);
+        control.pause.store(false, Ordering::Relaxed);
+        assert_eq!(closed.recv_timeout(Duration::from_secs(2))?, 2);
+        control.stop.store(true, Ordering::Relaxed);
+        assert_eq!(worker.join().unwrap()?, vec![[0.5; 2]; 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn recording_continues_across_old_limit_and_excludes_pauses() -> Result<()> {
+        let (tx, events) = mpsc::channel();
+        let (blocks, rx) = mpsc::sync_channel(2);
+        let format = Format::default();
+        let mut sink = Sink::new(Arc::default(), tx, format, blocks);
+        sink.rate = format.rate;
+        sink.count = 67_108_864 - 1;
+        sink.last = sink.count;
+        sink.control.pause.store(true, Ordering::Relaxed);
+        sink.push([1.; 2]);
+        sink.control.pause.store(false, Ordering::Relaxed);
+        for _ in 0..PACKET {
+            sink.push([0.25, 0.75]);
+        }
+        assert!(sink.active());
+        assert_eq!(sink.count, 67_108_864 - 1 + PACKET);
+        assert!(matches!(events.try_recv(), Ok(Event::Level(sec, 0.5)) if sec > 1398.));
+        drop(sink);
+        let (track, warning) = write_take(rx, format, "take".into())?;
+        assert!(warning.is_none());
+        assert_eq!(track.end(), PACKET);
+        let mut project = Project::default();
+        project.add(track, format, None);
+        assert_eq!(project.mix().frame(0), [0.5; 2]);
+        Ok(())
+    }
 }
