@@ -11,8 +11,8 @@
 **Многодорожечный аудиоредактор для Windows и macOS**<br>
 Запишите голос с микрофона, добавьте музыку и сведите дорожки в WAV или MP3.
 
-[![Скачать Sonovek v0.1.3 для Windows x64](https://img.shields.io/badge/Скачать%20v0.1.3-Windows%20x64-0078D4?style=for-the-badge)](https://github.com/megoRU/sonovek/releases/download/v0.1.3/Sonovek-0.1.3-x64-Setup.exe)
-[![Скачать Sonovek v0.1.3 для macOS Apple Silicon](https://img.shields.io/badge/Скачать%20v0.1.3-macOS%20Apple%20Silicon-222222?style=for-the-badge)](https://github.com/megoRU/sonovek/releases/download/v0.1.3/Sonovek-0.1.3-macos-arm64.dmg)
+[![Скачать Sonovek v0.1.4 для Windows x64](https://img.shields.io/badge/Скачать%20v0.1.4-Windows%20x64-0078D4?style=for-the-badge)](https://github.com/megoRU/sonovek/releases/download/v0.1.4/Sonovek-0.1.4-x64-Setup.exe)
+[![Скачать Sonovek v0.1.4 для macOS Apple Silicon](https://img.shields.io/badge/Скачать%20v0.1.4-macOS%20Apple%20Silicon-222222?style=for-the-badge)](https://github.com/megoRU/sonovek/releases/download/v0.1.4/Sonovek-0.1.4-macos-arm64.dmg)
 
 [Все версии](https://github.com/megoRU/sonovek/releases) · [Установка](#установка) · [Горячие клавиши](#горячие-клавиши) · [Для разработчиков](docs/development.md)
 

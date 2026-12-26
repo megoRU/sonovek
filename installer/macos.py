@@ -111,7 +111,6 @@ def main():
             "symlinks": {"Applications": "/Applications"},
             "icon": str(app / "Contents/Resources/Sonovek.icns"),
             "background": str(assets / "background.png"),
-            "hide_extensions": [app.name],
             "window_rect": ((160, 160), WINDOW),
             "icon_locations": LOCATIONS,
             "icon_size": 112,
