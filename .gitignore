@@ -1,0 +1,9 @@
+/target/
+*.pdb
+/.cargo/config.toml
+/dist/
+*.pem
+*.key
+*.pfx
+/.idea/
+/.run/

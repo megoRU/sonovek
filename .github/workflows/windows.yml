@@ -1,0 +1,101 @@
+name: Windows x64
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  AWS_LC_SYS_PREBUILT_NASM: '1'
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Read version and find the Windows SDK
+        shell: pwsh
+        run: |
+          $metadata = cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json
+          $version = ($metadata.packages | Where-Object name -eq 'sonovek').version
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Expected a stable version in Cargo.toml' }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "v$version") { throw 'Version mismatch' }
+          "APP_VERSION=$version" >> $env:GITHUB_ENV
+          $fxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\fxc.exe" |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$fxc) { throw 'Missing Windows SDK fxc.exe' }
+          "GPUI_FXC_PATH=$($fxc.FullName)" >> $env:GITHUB_ENV
+      - name: Compile the Windows application and tests
+        run: |
+          cargo build --locked --release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --release
+      - name: Build the Inno Setup installer
+        shell: pwsh
+        run: |
+          choco upgrade innosetup -y --no-progress
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $compiler = Get-ChildItem "${env:ProgramFiles(x86)}\Inno Setup *\ISCC.exe", "$env:ProgramFiles\Inno Setup *\ISCC.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$compiler) { throw 'Missing Inno Setup compiler' }
+          $image = Get-ChildItem -LiteralPath 'target/release/build' -Recurse -Filter 'wizard.png' |
+            Where-Object { Test-Path -LiteralPath (Join-Path $_.DirectoryName 'sonovek.ico') } |
+            Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+          if (!$image) { throw 'Missing installer graphics' }
+          & $compiler.FullName "/DAppVersion=$env:APP_VERSION" "/DAssetsDir=$($image.DirectoryName)" installer/windows.iss
+      - name: Exercise install, upgrade and removal
+        shell: pwsh
+        run: ./installer/smoke.ps1
+      - name: Sign with an ephemeral test key
+        if: github.ref_type != 'tag'
+        run: |
+          node installer/sign.mjs --test
+          "SONOVEK_TEST_SIGNATURE=1" >> $env:GITHUB_ENV
+      - name: Sign the installer and manifest
+        if: github.ref_type == 'tag'
+        env:
+          SONOVEK_SIGNING_KEY: ${{ secrets.SONOVEK_SIGNING_KEY }}
+        run: node installer/sign.mjs
+      - name: Verify the release with gpui-updater-core
+        run: cargo test --locked --release --bin sonovek -- --ignored --exact update::tests::verify_release
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Sonovek-Windows-x64
+          path: |
+            dist/*-Setup.exe
+            dist/*.minisig
+            dist/latest.json
+            dist/test.pub
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: Sonovek-Windows-x64
+          path: dist
+      - name: Publish the complete signed GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if (Test-Path 'dist/test.pub') { throw 'Test signature cannot be published' }
+          $files = (Get-ChildItem dist -File).FullName
+          if ($files.Count -ne 4) { throw 'Incomplete release' }
+          gh release create $env:GITHUB_REF_NAME @files --repo $env:GITHUB_REPOSITORY --verify-tag --title "Sonovek $env:GITHUB_REF_NAME" --generate-notes

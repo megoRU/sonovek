@@ -1,0 +1,78 @@
+[package]
+name = "sonovek"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+hot-reload = [
+    "dep:dioxus-cli-config", "dep:dioxus-devtools-types", "dep:subsecond",
+    "dep:futures", "dep:tungstenite", "dep:serde_json",
+    "dep:quote", "dep:syn", "dep:walkdir",
+    "dep:raw-window-handle", "dep:windows-sys",
+]
+
+[dependencies]
+anyhow = "1"
+cpal = "=0.18.2"
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["wayland", "x11", "font-kit"] }
+gpui-kit-assets = "=1.0.0"
+gpui-updater-core = "=0.4.4"
+rubato = "0.14.1"
+tempfile = "3"
+dioxus-cli-config = { version = "=0.7.10", optional = true }
+dioxus-devtools-types = { version = "=0.7.10", optional = true }
+subsecond = { version = "=0.7.10", optional = true }
+futures = { version = "0.3", optional = true }
+tungstenite = { version = "0.28", optional = true }
+serde_json = { version = "1", optional = true }
+quote = { version = "1", optional = true }
+syn = { version = "3", features = ["full"], optional = true }
+walkdir = { version = "2", optional = true }
+
+[build-dependencies]
+embed-resource = "3"
+image = { version = "0.25", default-features = false, features = ["ico"] }
+resvg = { version = "0.49", default-features = false }
+
+[dev-dependencies]
+serde_json = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = { version = "0.6", optional = true }
+windows-sys = { version = "0.61.2", optional = true, features = [
+  "Win32_System_LibraryLoader", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging",
+] }
+windows = { version = "0.62.2", features = [
+  "Win32_Media_Audio", "Win32_Media_KernelStreaming", "Win32_Media_Multimedia",
+  "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_Ole",
+  "Win32_Storage_EnhancedStorage", "Win32_UI_Shell_PropertiesSystem"
+] }
+
+[patch.crates-io]
+gpui = { path = "vendor/gpui" }
+
+[profile.dev]
+debug = 0
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 0
+
+[profile.dev.package.gpui]
+opt-level = 2
+debug-assertions = false
+
+[profile.dev.package.taffy]
+opt-level = 2
+
+[profile.dev.package.gpui_renderer_d3d11]
+debug-assertions = false
+
+[profile.dev.package.rustfft]
+opt-level = 2
+
