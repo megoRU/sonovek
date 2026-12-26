@@ -49,7 +49,15 @@ impl Format {
     }
 }
 
+fn gcd(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
 pub fn resample(input: Vec<Frame>, from: u32, to: u32) -> Result<Vec<Frame>> {
+    ensure!(from > 0 && to > 0, "Некорректная частота дискретизации");
     if from == to {
         return Ok(input);
     }
@@ -58,7 +66,11 @@ pub fn resample(input: Vec<Frame>, from: u32, to: u32) -> Result<Vec<Frame>> {
         frames <= MAX_FRAMES,
         "Слишком длинная дорожка после пересчёта частоты"
     );
-    let mut fft = FftFixedInOut::<f32>::new(from as usize, to as usize, 2048, 2)?;
+    // Rubato 0.14 rounds the requested size in output frames. Both block lengths
+    // must be even so the sinc center and output_delay() describe the same instant.
+    let output_period = (to / gcd(from, to)) as usize;
+    let chunk = 2048_usize.next_multiple_of(2 * output_period);
+    let mut fft = FftFixedInOut::<f32>::new(from as usize, to as usize, chunk, 2)?;
     let mut src = fft.input_buffer_allocate(true);
     let mut dst = fft.output_buffer_allocate(true);
     let mut result = Vec::with_capacity(frames);
@@ -349,11 +361,19 @@ mod tests {
     }
     #[test]
     fn conversion_preserves_duration_and_alignment() {
-        let mut source = vec![[0.; 2]; 44100];
-        source[22050][0] = 1.;
-        let out = resample(source, 44100, 48000).unwrap();
-        assert_eq!(out.len(), 48000);
-        assert!(out[24000][0] > 0.8);
-        assert_eq!(out[24000][1], 0.);
+        for (from, to) in [(44100, 48000), (32000, 48000), (48000, 44100)] {
+            let mut source = vec![[0.; 2]; from as usize];
+            source[from as usize / 2][0] = 1.;
+            let out = resample(source, from, to).unwrap();
+            assert_eq!(out.len(), to as usize);
+            let (peak, frame) = out
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a[0].abs().total_cmp(&b[0].abs()))
+                .unwrap();
+            assert_eq!(peak, to as usize / 2, "{from} -> {to}");
+            assert!(frame[0] > 0.8, "{from} -> {to}: {}", frame[0]);
+            assert!(out.iter().all(|frame| frame[1] == 0.));
+        }
     }
 }
