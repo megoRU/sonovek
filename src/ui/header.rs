@@ -116,7 +116,7 @@ impl Studio {
                 "download",
                 "Экспорт WAV",
                 MINT,
-                has,
+                self.project.len() > 0,
             ))
     }
 }
@@ -138,7 +138,7 @@ fn window_controls(window: &Window) -> Div {
         .flex_none()
         .h_full()
         .children(controls.map(|(area, name, glyph)| {
-            // GPUI handles native caption clicks, including WM_CLOSE and the unsaved-project prompt.
+            // WM_CLOSE goes through Studio's close handler.
             let body = row()
                 .id(name)
                 .role(Role::Button)

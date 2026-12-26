@@ -125,9 +125,6 @@ pub(super) fn artwork(record: bool, hover: f32, intro: f32) -> impl IntoElement 
                         ),
                     );
                 }
-                b.disc(x, y, 39. + 2. * hover, rgb(0x472532));
-                b.disc(x, y, 35. + 2. * hover, gradient(0xff9a7e, 0xff636a));
-                b.disc(x, y, 15. + hover, rgb(0xfff4ed));
             } else {
                 // The dense waveforms stay on a fixed grid. Only the cursor travels.
                 let playhead = x + 8.75 + 24. * hover - 56. * (1. - smooth(intro));

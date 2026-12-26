@@ -1,14 +1,17 @@
 mod art;
+mod dialog;
 mod editor;
 mod header;
 mod motion;
 mod screens;
 mod settings;
 
+use dialog::Dialog;
+use editor::Drag;
 use motion::{Control, control, enter, spring};
 
 use crate::{
-    audio::{Format, Playback, Project},
+    audio::{Format, Playback, Project, Track},
     recording::{self, Input, Session},
     update::{self, Status},
     wav,
@@ -99,6 +102,11 @@ enum Cmd {
     Undo,
     Redo,
     Reset,
+    Dismiss,
+    Confirm,
+    AddTrack,
+    ImportInto(usize),
+    RecordInto(usize),
     Select(usize),
     Mute(usize),
     Solo(usize),
@@ -119,6 +127,7 @@ pub struct Studio {
     undo: VecDeque<Project>,
     redo: Vec<Project>,
     selected: usize,
+    clip: usize,
     cursor: usize,
     player: Option<Playback>,
     inputs: Vec<Input>,
@@ -130,46 +139,47 @@ pub struct Studio {
     elapsed: f64,
     busy: Option<&'static str>,
     note: Option<(String, bool)>,
+    dialog: Option<Dialog>,
     dirty: bool,
     scroll: ScrollHandle,
     timeline: Rc<Cell<Bounds<Pixels>>>,
-    dragging: Option<(usize, f32, usize, bool, usize)>,
+    dragging: Option<Drag>,
 }
 impl Studio {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let view = cx.weak_entity();
-        window.on_window_should_close(cx, move |window, cx| {
+        window.on_window_should_close(cx, move |_window, cx| {
             #[cfg(all(debug_assertions, feature = "hot-reload"))]
-            crate::hmr::save_window(window);
+            crate::hmr::save_window(_window);
             let Some(view) = view.upgrade() else {
                 return true;
             };
-            let state = view.read(cx);
-            if state.session.is_some() || state.busy.is_some() {
-                let _prompt = window.prompt(
-                    PromptLevel::Info,
-                    "Сначала завершите запись или обработку",
-                    None,
-                    &["OK"],
-                    cx,
-                );
-                return false;
-            }
-            if !state.dirty {
-                return true;
-            }
-            let answer = confirm_discard(window, cx);
-            window
-                .spawn(cx, async move |cx| {
-                    if answer.await {
-                        let _ = cx.update(|window, _| window.remove_window());
-                    }
-                })
-                .detach();
-            false
+            view.update(cx, |s, cx| {
+                if s.dialog.is_some() {
+                    return false;
+                }
+                let dialog = if s.busy.is_some() {
+                    Dialog::Busy
+                } else if s.session.is_some() {
+                    Dialog::Recording
+                } else if s.dirty {
+                    Dialog::Exit
+                } else {
+                    return true;
+                };
+                s.show_dialog(dialog);
+                cx.notify();
+                false
+            })
         });
+        cx.observe_window_activation(window, |s, w, cx| {
+            if !w.is_window_active() && s.dragging.take().is_some() {
+                cx.notify();
+            }
+        })
+        .detach();
         let mut studio = Self {
             auto_check: update::auto_check(),
             update: Status::Idle,
@@ -180,6 +190,7 @@ impl Studio {
             undo: VecDeque::new(),
             redo: Vec::new(),
             selected: 0,
+            clip: 0,
             cursor: 0,
             player: None,
             inputs: vec![],
@@ -191,6 +202,7 @@ impl Studio {
             elapsed: 0.,
             busy: None,
             note: None,
+            dialog: None,
             dirty: false,
             scroll: ScrollHandle::new(),
             timeline: Rc::default(),
@@ -199,8 +211,8 @@ impl Studio {
         studio.schedule_updates(cx);
         studio
     }
-    fn error(&mut self, e: impl std::fmt::Display) {
-        self.note = Some((format!("{e:#}"), true));
+    fn error(&mut self, message: impl Into<String>) {
+        self.note = Some((message.into(), true));
     }
     fn checkpoint(&mut self) {
         self.player = None;
@@ -234,7 +246,7 @@ impl Studio {
                         s.inputs = list;
                         s.check_input();
                     }
-                    Err(e) => s.error(e),
+                    Err(e) => s.error(dialog::message(&e)),
                 }
                 cx.notify();
             });
@@ -249,6 +261,10 @@ impl Studio {
             self.raw &= input.raw;
         }
     }
+    fn empty_target(&self, origin: Page) -> Option<usize> {
+        let track = self.project.tracks.get(self.selected)?;
+        (origin == Page::Editor && track.clips.is_empty()).then_some(self.selected)
+    }
     fn open(&mut self, cx: &mut Context<Self>) {
         self.player = None;
         self.busy = Some("Открытие WAV…");
@@ -261,19 +277,29 @@ impl Studio {
             },
             "wav",
         );
-        let mut rate = (!self.project.tracks.is_empty()).then_some(self.project.format.rate);
+        let mut rate = (self.project.len() > 0).then_some(self.project.format.rate);
+        let target = self.empty_target(self.page);
         let executor = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
             let result: anyhow::Result<_> = async {
-                let Some(files) = picker.await?? else {
+                let Some(files) = picker
+                    .await
+                    .map_err(|_| anyhow::anyhow!("Выбор WAV прерван"))?
+                    .map_err(|_| anyhow::anyhow!("Не удалось открыть окно выбора WAV"))?
+                else {
                     return Ok(None);
                 };
                 executor
                     .spawn(async move {
                         let mut tracks = Vec::new();
                         for path in files {
-                            let (track, f) = wav::read(&path, rate)
-                                .map_err(|e| anyhow::anyhow!("{} — {e:#}", path.display()))?;
+                            let (track, f) = wav::read(&path, rate).map_err(|e| {
+                                anyhow::anyhow!(
+                                    "{} — {}",
+                                    path.file_name().unwrap_or_default().to_string_lossy(),
+                                    dialog::message(&e)
+                                )
+                            })?;
                             rate = Some(f.rate);
                             tracks.push((track, f));
                         }
@@ -287,14 +313,15 @@ impl Studio {
                 match result {
                     Ok(Some(tracks)) if !tracks.is_empty() => {
                         s.checkpoint();
+                        let mut target = target;
                         for (t, f) in tracks {
-                            s.project.add(t, f);
+                            s.selected = s.project.add(t, f, target.take());
                         }
-                        s.selected = s.project.tracks.len() - 1;
-                        s.scroll.scroll_to_bottom();
+                        s.clip = 0;
+                        s.scroll.scroll_to_item(s.selected);
                         s.page = Page::Editor;
                     }
-                    Err(e) => s.error(e),
+                    Err(e) => s.error(dialog::message(&e)),
                     _ => {}
                 }
                 cx.notify();
@@ -314,7 +341,11 @@ impl Studio {
         let executor = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
             let result: anyhow::Result<_> = async {
-                let Some(mut path) = picker.await?? else {
+                let Some(mut path) = picker
+                    .await
+                    .map_err(|_| anyhow::anyhow!("Выбор папки прерван"))?
+                    .map_err(|_| anyhow::anyhow!("Не удалось открыть окно сохранения WAV"))?
+                else {
                     return Ok(None);
                 };
                 if path.extension().is_none() {
@@ -337,11 +368,14 @@ impl Studio {
                 match result {
                     Ok(Some(path)) => {
                         // A mixdown cannot restore separate tracks or muted audio.
-                        s.dirty =
-                            s.project.tracks.len() > 1 || s.project.tracks.iter().any(|t| t.muted);
+                        s.dirty = s.project.tracks.len() > 1
+                            || s.project
+                                .tracks
+                                .iter()
+                                .any(|t| t.muted || t.clips.len() > 1);
                         s.note = Some((format!("Сохранено в {}", path.display()), false));
                     }
-                    Err(e) => s.error(e),
+                    Err(e) => s.error(dialog::message(&e)),
                     _ => {}
                 }
                 cx.notify();
@@ -358,10 +392,14 @@ impl Studio {
         }
         match Playback::start(&self.project, self.cursor) {
             Ok(p) => self.player = Some(p),
-            Err(e) => self.error(e),
+            Err(e) => self.error(dialog::message(&e)),
         }
     }
     fn act(&mut self, cmd: Cmd, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog.is_some() {
+            self.handle_dialog(cmd, window, cx);
+            return;
+        }
         if self.busy.is_some() {
             return;
         }
@@ -375,7 +413,9 @@ impl Studio {
                     self.auto_check = !self.auto_check;
                     self.check_automatically(cx);
                 }
-                Err(e) => self.error(format!("Не удалось сохранить настройку — {e}")),
+                Err(_) => self.error(
+                    "Не удалось сохранить настройку. Проверьте права на запись в папку приложения.",
+                ),
             },
             Cmd::Update => self.advance_update(cx),
             Cmd::Home => {
@@ -384,11 +424,14 @@ impl Studio {
             }
             Cmd::Editor => self.page = Page::Editor,
             Cmd::Back => self.page = self.return_to,
-            Cmd::Setup => {
+            Cmd::Setup | Cmd::RecordInto(_) => {
+                if let Cmd::RecordInto(i) = cmd {
+                    self.select_track(i);
+                }
                 self.player = None;
                 self.return_to = self.page;
                 self.page = Page::Setup;
-                if has {
+                if self.project.len() > 0 {
                     self.format.rate = self.project.format.rate;
                 } else if !matches!(self.format.rate, 44100 | 48000 | 96000) {
                     self.format.rate = Format::default().rate;
@@ -407,11 +450,14 @@ impl Studio {
             Cmd::Record if !self.inputs.is_empty() => {
                 self.levels.clear();
                 self.elapsed = 0.;
+                let index = self
+                    .empty_target(self.return_to)
+                    .unwrap_or(self.project.tracks.len());
                 self.session = Some(Session::start(
                     self.inputs[self.input].clone(),
                     self.format,
                     self.raw,
-                    format!("Запись {:02}", self.project.tracks.len() + 1),
+                    format!("Запись {:02}", index + 1),
                 ));
                 self.page = Page::Recording;
             }
@@ -426,11 +472,17 @@ impl Studio {
                     self.busy = Some("Подготовка дорожки…");
                 }
             }
-            Cmd::Open => self.open(cx),
-            Cmd::Export if has => self.export(cx),
+            Cmd::Open | Cmd::ImportInto(_) => {
+                if let Cmd::ImportInto(i) = cmd {
+                    self.select_track(i);
+                }
+                self.open(cx);
+            }
+            Cmd::Export if self.project.len() > 0 => self.export(cx),
             Cmd::Rewind => {
                 self.player = None;
                 self.cursor = 0;
+                self.clip = 0;
             }
             Cmd::Play => {
                 if self.player.take().is_none() {
@@ -454,28 +506,21 @@ impl Studio {
                     self.dirty = true;
                 }
             }
-            Cmd::Reset => {
-                self.player = None;
-                let answer = confirm_discard(window, cx);
-                cx.spawn(async move |this, cx| {
-                    if answer.await {
-                        let _ = this.update(cx, |s, cx| {
-                            s.project = Project::default();
-                            s.undo.clear();
-                            s.redo.clear();
-                            s.selected = 0;
-                            s.cursor = 0;
-                            s.dirty = false;
-                            cx.notify();
-                        });
-                    }
-                })
-                .detach();
+            Cmd::Reset => self.show_dialog(Dialog::Reset),
+            Cmd::AddTrack => {
+                self.checkpoint();
+                self.selected = self.project.tracks.len();
+                self.clip = 0;
+                self.project.tracks.push(Track {
+                    name: format!("Дорожка {:02}", self.selected + 1),
+                    ..Track::default()
+                });
+                self.scroll.scroll_to_bottom();
             }
-            Cmd::Select(i) => self.selected = i,
+            Cmd::Select(i) => self.select_track(i),
             Cmd::Solo(i) | Cmd::Mute(i) | Cmd::Gain(i, _) => {
                 self.remember_edit();
-                self.selected = i;
+                self.select_track(i);
                 let t = &mut self.project.tracks[i];
                 match cmd {
                     Cmd::Solo(_) => t.solo = !t.solo,
@@ -489,30 +534,35 @@ impl Studio {
             }
             Cmd::Remove if has => {
                 self.checkpoint();
-                self.project.tracks.remove(self.selected);
+                let track = &mut self.project.tracks[self.selected];
+                if track.clips.len() > 1 {
+                    track.clips.remove(self.clip);
+                } else {
+                    self.project.tracks.remove(self.selected);
+                    self.clip = 0;
+                }
             }
-            Cmd::Nudge(d) if has => {
+            Cmd::Nudge(d) if has && !self.project.tracks[self.selected].clips.is_empty() => {
                 self.checkpoint();
                 let t = &mut self.project.tracks[self.selected];
-                t.start = t
+                let start = t.clips[self.clip]
                     .start
                     .saturating_add_signed(d as isize * self.project.format.rate as isize / 10);
+                t.move_clip(self.clip, start);
             }
             Cmd::Split | Cmd::TrimLeft | Cmd::TrimRight
-                if has && self.project.tracks[self.selected].contains_cut(self.cursor) =>
+                if has && let Some(i) = self.project.tracks[self.selected].cut_at(self.cursor) =>
             {
                 self.checkpoint();
                 let t = &mut self.project.tracks[self.selected];
+                self.clip = i;
                 match cmd {
-                    Cmd::TrimLeft => t.trim_start(self.cursor),
-                    Cmd::TrimRight => t.trim_end(self.cursor),
+                    Cmd::TrimLeft => t.clips[i].trim_start(self.cursor),
+                    Cmd::TrimRight => t.clips[i].trim_end(self.cursor),
                     _ => {
-                        let mut right = t.clone();
-                        right.trim_start(self.cursor);
-                        t.trim_end(self.cursor);
-                        self.selected += 1;
-                        self.project.tracks.insert(self.selected, right);
-                        self.scroll.scroll_to_item(self.selected);
+                        if let Some(right) = t.split(self.cursor) {
+                            self.clip = right;
+                        }
                     }
                 }
             }
@@ -522,13 +572,25 @@ impl Studio {
             .selected
             .min(self.project.tracks.len().saturating_sub(1));
         self.cursor = self.cursor.min(self.project.len());
+        self.clip = self.clip.min(
+            self.project
+                .tracks
+                .get(self.selected)
+                .map_or(0, |t| t.clips.len().saturating_sub(1)),
+        );
         cx.notify();
+    }
+    fn select_track(&mut self, i: usize) {
+        if self.selected != i {
+            self.selected = i;
+            self.clip = self.project.tracks[i].clip_at(self.cursor).unwrap_or(0);
+        }
     }
     fn tick(&mut self, window: &mut Window) {
         if let Some(p) = &self.player {
             self.cursor = p.cursor.load(Relaxed);
             if let Ok(e) = p.errors.try_recv() {
-                self.error(e);
+                self.error(dialog::message(&e));
                 self.player = None;
             } else if self.cursor >= self.project.len() {
                 self.player = None;
@@ -550,15 +612,16 @@ impl Studio {
                         match result {
                             Err(e) => {
                                 self.page = Page::Setup;
-                                self.error(e);
+                                self.error(dialog::message(&e));
                             }
                             Ok((mut t, warning)) => {
                                 self.checkpoint();
-                                t.start = self.cursor;
-                                self.project.add(t, self.format);
-                                self.selected = self.project.tracks.len() - 1;
+                                t.clips[0].start = self.cursor;
+                                let target = self.empty_target(self.return_to);
+                                self.selected = self.project.add(t, self.format, target);
+                                self.clip = 0;
                                 self.page = Page::Editor;
-                                self.scroll.scroll_to_bottom();
+                                self.scroll.scroll_to_item(self.selected);
                                 if let Some(w) = warning {
                                     self.error(w);
                                 }
@@ -577,6 +640,11 @@ impl Studio {
                 }
             }
         }
+        if matches!(self.dialog, Some(Dialog::Busy)) && self.busy.is_none()
+            || matches!(self.dialog, Some(Dialog::Recording)) && self.session.is_none()
+        {
+            self.dialog = None;
+        }
         if self.session.is_some() || self.player.is_some() {
             window.request_animation_frame();
         }
@@ -586,6 +654,12 @@ impl Studio {
             return;
         }
         let key = e.keystroke.key.as_str();
+        if self.dialog.is_some() {
+            if key == "escape" {
+                self.act(Cmd::Dismiss, w, cx);
+            }
+            return;
+        }
         let ctrl = e.keystroke.modifiers.control || e.keystroke.modifiers.platform;
         let cmd = match (self.page, key, ctrl) {
             (Page::Home | Page::Editor, "r", false) => Cmd::Setup,
@@ -598,6 +672,7 @@ impl Studio {
             (Page::Editor | Page::Settings, "escape", _) => Cmd::Home,
             (Page::Editor, "space", _) => Cmd::Play,
             (Page::Editor, "home", _) => Cmd::Rewind,
+            (Page::Editor, "t", true) => Cmd::AddTrack,
             (Page::Editor, "delete", _) => Cmd::Remove,
             (Page::Editor, "s", true) => Cmd::Export,
             (Page::Editor, "s", false) => Cmd::Split,
@@ -607,19 +682,6 @@ impl Studio {
         };
         self.act(cmd, w, cx);
     }
-}
-fn confirm_discard(w: &mut Window, cx: &mut App) -> impl Future<Output = bool> + use<> {
-    let prompt = w.prompt(
-        PromptLevel::Warning,
-        "Закрыть проект?",
-        Some("Дорожки и несохранённые изменения будут потеряны."),
-        &[
-            PromptButton::cancel("Отмена"),
-            PromptButton::new("Закрыть проект"),
-        ],
-        cx,
-    );
-    async move { matches!(prompt.await, Ok(1)) }
 }
 
 fn button(
@@ -694,7 +756,7 @@ impl Render for Studio {
 
 impl Studio {
     pub(crate) fn can_restart(&self) -> bool {
-        !self.dirty && self.session.is_none() && self.busy.is_none()
+        !self.dirty && self.session.is_none() && self.busy.is_none() && self.dialog.is_none()
     }
 
     #[cfg_attr(all(debug_assertions, feature = "hot-reload"), inline(never))]
@@ -742,20 +804,30 @@ impl Studio {
                 |el, (msg, error)| {
                     let color = if error { ROSE } else { MINT };
                     let dismiss = self.busy.is_none();
+                    let bottom = if self.page == Page::Editor { 74. } else { 14. };
                     let status = row()
                         .id("status")
-                        .max_w(px(840.))
-                        .py_2()
+                        .occlude()
+                        .max_w(px(640.))
+                        .py_3()
                         .px_4()
                         .gap_3()
                         .rounded_lg()
                         .border_1()
-                        .child(icon(
-                            if error { "circle-alert" } else { "info" },
-                            16.,
-                            color,
-                        ))
-                        .child(label(msg, 13., TEXT).min_w_0())
+                        .child(
+                            row()
+                                .size(px(30.))
+                                .flex_none()
+                                .rounded(px(9.))
+                                .justify_center()
+                                .bg(rgb(color).opacity(0.12))
+                                .child(icon(
+                                    if error { "circle-alert" } else { "info" },
+                                    17.,
+                                    color,
+                                )),
+                        )
+                        .child(label(msg, 13., TEXT).min_w_0().line_height(px(19.)))
                         .when(dismiss, |e| {
                             e.cursor_pointer()
                                 .child(icon("x", 14., DIM))
@@ -787,10 +859,13 @@ impl Studio {
                                 ("status-in", dismiss as usize),
                                 Animation::new(Duration::from_millis(200))
                                     .with_easing(ease_out_quint()),
-                                |el, t| el.bottom(px(14. * t)).opacity(t),
+                                move |el, t| el.bottom(px(bottom - 12. * (1. - t))).opacity(t),
                             ),
                     )
                 },
             )
+            .when_some(self.dialog, |el, dialog| {
+                el.child(self.dialog_view(dialog, cx))
+            })
     }
 }

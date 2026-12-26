@@ -190,7 +190,7 @@ pub fn write(path: &Path, project: &Project) -> Result<()> {
     w.flush()?;
     drop(w);
     tmp.as_file().sync_all()?;
-    tmp.persist(path)?;
+    tmp.persist(path).map_err(|e| e.error)?;
     Ok(())
 }
 
@@ -209,13 +209,13 @@ mod tests {
                     channels,
                 };
                 let mut project = Project::default();
-                project.add(Track::new("test".into(), vec![[-0.5, 0.25]; 3])?, f);
+                project.add(Track::new("test".into(), vec![[-0.5, 0.25]; 3])?, f, None);
                 write(&path, &project)?;
                 let (t, format) = read(&path, None)?;
                 assert_eq!(format, f);
-                assert_eq!(t.len, 3);
+                assert_eq!(t.end(), 3);
                 let mut p = Project::default();
-                p.add(t, format);
+                p.add(t, format, None);
                 assert_eq!(
                     p.mix().frame(2),
                     if channels == 1 {

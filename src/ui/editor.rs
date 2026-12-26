@@ -1,6 +1,19 @@
 use super::*;
-use crate::audio::Track;
 const LABEL: f32 = 246.;
+
+#[derive(Clone, Copy)]
+pub(super) enum Drag {
+    Seek {
+        resume: bool,
+    },
+    Clip {
+        down: f32,
+        start: usize,
+        span: usize,
+        moved: bool,
+        resume: bool,
+    },
+}
 
 fn waveform(
     track: Track,
@@ -8,6 +21,7 @@ fn waveform(
     span: usize,
     cursor: usize,
     selected: AnimationPhase,
+    active_clip: usize,
 ) -> impl IntoElement {
     canvas(
         |_, _, _| (),
@@ -20,31 +34,37 @@ fn waveform(
                 let shade = if i % 4 == 0 { 0xffffff16 } else { 0xffffff08 };
                 b.rect(i as f32 * w / 24., 0., 1., h, 0., rgba(shade));
             }
-            let left = x(track.start);
-            let width = (x(track.len)).max(1.);
-            b.rect(
-                left,
-                9.,
-                width,
-                h - 18.,
-                7.,
-                color.opacity(selected.interpolate(0.12, 0.21)),
-            );
-            b.rect(left, 9., 2.8, h - 18., 1.4, color);
-            b.rect(left, h / 2., width, 1., 0., color.opacity(0.44));
-            let bars = (width / 2.5).max(1.) as usize;
             let gain = 10f32.powf(track.gain_db as f32 / 20.);
-            for i in 0..bars {
-                let level = track.peak(i * track.len / bars, (i + 1) * track.len / bars) * gain;
-                let height = 1. + level.min(1.) * (h - 33.);
+            for (index, clip) in track.clips.iter().enumerate() {
+                let left = x(clip.start);
+                if left >= w {
+                    break;
+                }
+                let width = (x(clip.len) - 1.).max(1.);
+                let active = if index == active_clip { selected.0 } else { 0. };
                 b.rect(
-                    left + i as f32 * width / bars as f32,
-                    (h - height) / 2.,
-                    1.6,
-                    height,
-                    0.8,
-                    if level > 1. { rgb(ROSE) } else { color },
+                    left,
+                    9.,
+                    width,
+                    h - 18.,
+                    7.,
+                    color.opacity(0.12 + active * 0.12),
                 );
+                b.rect(left, 9., width.min(2.8), h - 18., 1.4, color);
+                b.rect(left, h / 2., width, 1., 0., color.opacity(0.44));
+                let bars = (width / 2.5).max(1.) as usize;
+                for i in 0..bars {
+                    let level = clip.peak(i * clip.len / bars, (i + 1) * clip.len / bars) * gain;
+                    let height = 1. + level.min(1.) * (h - 33.);
+                    b.rect(
+                        left + i as f32 * width / bars as f32,
+                        (h - height) / 2.,
+                        1.6,
+                        height,
+                        0.8,
+                        if level > 1. { rgb(ROSE) } else { color },
+                    );
+                }
             }
             b.rect(x(cursor).min(w - 2.), 0., 1.5, h, 0., rgb(TEXT));
         },
@@ -52,49 +72,119 @@ fn waveform(
     .size_full()
 }
 
+fn frame_at(x: f32, width: f32, span: usize) -> usize {
+    ((x / width.max(1.)).clamp(0., 1.) * span as f32).round() as usize
+}
+
 impl Studio {
     fn span(&self) -> usize {
-        self.dragging
-            .map(|d| d.4)
-            .unwrap_or_else(|| self.project.len().max(1) * 11 / 10)
-            .max(1)
+        match self.dragging {
+            Some(Drag::Clip { span, .. }) => span,
+            _ => (self.project.len() * 11 / 10).max(1),
+        }
     }
+
     fn seek(&mut self, position: Pixels) {
         let bounds = self.timeline.get();
-        let frac = ((position - bounds.origin.x).as_f32() / bounds.size.width.as_f32().max(1.))
-            .clamp(0., 1.);
-        self.cursor = ((frac * self.span() as f32).round() as usize).min(self.project.len());
-        if self.player.take().is_some() && self.cursor < self.project.len() {
-            self.play();
+        let x = (position - bounds.origin.x).as_f32();
+        self.cursor = frame_at(x, bounds.size.width.as_f32(), self.span()).min(self.project.len());
+        if let Some(i) = self.project.tracks[self.selected].clip_at(self.cursor) {
+            self.clip = i;
         }
     }
-    fn drag(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let Some((i, down, start, moved, span)) = self.dragging else {
-            return;
-        };
-        let delta = e.position.x.as_f32() - down;
-        if e.pressed_button != Some(MouseButton::Left) {
-            self.dragging = None;
+
+    fn begin_drag(&mut self, position: Pixels, lane: Option<usize>, cx: &mut Context<Self>) {
+        if self.busy.is_some() || self.dialog.is_some() {
             return;
         }
-        if !moved {
-            if delta.abs() < 3. {
-                return;
-            }
-            self.checkpoint();
-            self.dragging = Some((i, down, start, true, span));
+        let bounds = self.timeline.get();
+        let width = bounds.size.width.as_f32();
+        let span = self.span();
+        let x = (position - bounds.origin.x).as_f32();
+        let on_cursor = (x - self.cursor as f32 * width / span as f32).abs() <= 6.;
+        let resume = self.player.take().is_some();
+        if let Some(i) = lane {
+            self.select_track(i);
         }
-        let offset = delta * span as f32 / self.timeline.get().size.width.as_f32().max(1.);
-        self.project.tracks[i].start = start
-            .saturating_add_signed(offset.round() as isize)
-            .min(span - 1);
-        self.cursor = self.cursor.min(self.project.len());
+        self.seek(position);
+        self.dragging = Some(
+            if lane.is_some()
+                && !on_cursor
+                && let Some(i) = self.project.tracks[self.selected].clip_at(self.cursor)
+            {
+                Drag::Clip {
+                    down: position.as_f32(),
+                    start: self.project.tracks[self.selected].clips[i].start,
+                    span,
+                    moved: false,
+                    resume,
+                }
+            } else {
+                Drag::Seek { resume }
+            },
+        );
         cx.notify();
     }
-    fn release(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.dragging.take().is_some() {
-            cx.notify();
+
+    fn drag(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(drag) = self.dragging else { return };
+        if e.pressed_button != Some(MouseButton::Left) {
+            self.finish_drag(cx);
+            return;
         }
+        match drag {
+            Drag::Seek { .. } => self.seek(e.position.x),
+            Drag::Clip {
+                down,
+                start,
+                span,
+                moved,
+                ..
+            } => {
+                let delta = e.position.x.as_f32() - down;
+                let offset = delta * span as f32 / self.timeline.get().size.width.as_f32().max(1.);
+                let target = start
+                    .saturating_add_signed(offset.round() as isize)
+                    .min(span - 1);
+                if !moved {
+                    let (min, max) = self.project.tracks[self.selected].move_bounds(self.clip);
+                    if delta.abs() < 3. || target.clamp(min, max) == start {
+                        return;
+                    }
+                    self.checkpoint();
+                    self.dragging = Some(Drag::Clip {
+                        down,
+                        start,
+                        span,
+                        moved: true,
+                        resume: false,
+                    });
+                }
+                self.project.tracks[self.selected].move_clip(self.clip, target);
+                self.cursor = self.cursor.min(self.project.len());
+            }
+        }
+        cx.notify();
+    }
+
+    fn finish_drag(&mut self, cx: &mut Context<Self>) {
+        let Some(drag) = self.dragging.take() else {
+            return;
+        };
+        let resume = match drag {
+            Drag::Seek { resume } | Drag::Clip { resume, .. } => resume,
+        };
+        if resume && self.cursor < self.project.len() {
+            self.play();
+        }
+        cx.notify();
+    }
+
+    fn release(&mut self, e: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.dragging, Some(Drag::Seek { .. })) {
+            self.seek(e.position.x);
+        }
+        self.finish_drag(cx);
     }
     fn ruler(&self, cx: &Context<Self>) -> Div {
         let span = self.span();
@@ -106,13 +196,29 @@ impl Studio {
             .flex_none()
             .bg(rgb(0x17181f))
             .child(
-                label(
-                    format!("Дорожки  ·  {}", self.project.tracks.len()),
-                    13.,
-                    DIM,
-                )
-                .w(px(LABEL))
-                .pl_5(),
+                row()
+                    .w(px(LABEL))
+                    .flex_none()
+                    .px_4()
+                    .child(label(
+                        format!("Дорожки  ·  {}", self.project.tracks.len()),
+                        13.,
+                        DIM,
+                    ))
+                    .child(gap())
+                    .child(
+                        button(
+                            cx,
+                            "add-track",
+                            Cmd::AddTrack,
+                            "plus",
+                            "Дорожка",
+                            PANEL,
+                            true,
+                        )
+                        .h(px(28.))
+                        .px_2(),
+                    ),
             )
             .child(control(
                 row()
@@ -120,7 +226,7 @@ impl Studio {
                     .relative()
                     .flex_1()
                     .h_full()
-                    .cursor_pointer()
+                    .cursor_col_resize()
                     .child(
                         canvas(
                             move |b, _, _| timeline.set(b),
@@ -158,10 +264,7 @@ impl Studio {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|s, e: &MouseDownEvent, _, cx| {
-                            if s.busy.is_none() {
-                                s.seek(e.position.x);
-                                cx.notify();
-                            }
+                            s.begin_drag(e.position.x, None, cx);
                         }),
                     ),
                 true,
@@ -174,6 +277,7 @@ impl Studio {
         let color = COLORS[i % COLORS.len()];
         let muted = t.muted || (solo && !t.solo);
         let track = t.clone();
+        let active_clip = self.clip;
         let cursor = self.cursor;
         let span = self.span();
         let controls = col()
@@ -281,49 +385,69 @@ impl Studio {
                     el.bg(active.interpolate(rgb(SURFACE), rgb(0x252731)))
                         .border_color(active.interpolate(rgb(SURFACE), rgb(color)))
                 },
-            ))
-            .child(control(
-                div()
-                    .id(("wave", i))
-                    .h_full()
-                    .flex_1()
-                    .overflow_hidden()
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |s, e: &MouseDownEvent, _, cx| {
-                            if s.busy.is_some() {
-                                return;
-                            }
-                            s.selected = i;
-                            s.seek(e.position.x);
-                            let t = &s.project.tracks[i];
-                            let bounds = s.timeline.get();
-                            let at = ((e.position.x - bounds.origin.x).as_f32()
-                                / bounds.size.width.as_f32().max(1.)
-                                * s.span() as f32) as usize;
-                            if (t.start..t.end()).contains(&at) {
-                                s.dragging =
-                                    Some((i, e.position.x.as_f32(), t.start, false, s.span()));
-                            }
-                            cx.notify();
-                        }),
-                    ),
-                true,
-                selected,
-                move |el, hover, active| {
-                    let base = active.interpolate(rgb(0x14151b), rgb(0x191b23));
-                    el.bg(hover.interpolate(base, rgb(0x20232b))).child(
-                        div()
-                            .size_full()
-                            .with_spring("mute", spring(muted), move |el, quiet| {
-                                let wave = quiet.interpolate(rgb(color), rgb(0x626677));
-                                el.child(waveform(track, wave, span, cursor, active))
-                            }),
-                    )
-                },
             ));
-        enter(("track-in", i), lane, 0)
+        let wave = control(
+            div()
+                .id(("wave", i))
+                .h_full()
+                .flex_1()
+                .overflow_hidden()
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                        s.begin_drag(e.position.x, Some(i), cx);
+                    }),
+                ),
+            true,
+            selected,
+            move |el, hover, active| {
+                let base = active.interpolate(rgb(0x14151b), rgb(0x191b23));
+                el.bg(hover.interpolate(base, rgb(0x20232b)))
+                    .child(div().size_full().with_spring(
+                        "mute",
+                        spring(muted),
+                        move |el, quiet| {
+                            let wave = quiet.interpolate(rgb(color), rgb(0x626677));
+                            el.child(waveform(track, wave, span, cursor, active, active_clip))
+                        },
+                    ))
+            },
+        );
+        let content =
+            row()
+                .relative()
+                .flex_1()
+                .h_full()
+                .child(wave)
+                .when(t.clips.is_empty(), |el| {
+                    el.child(
+                        row()
+                            .absolute()
+                            .right_4()
+                            .gap_2()
+                            .occlude()
+                            .child(button(
+                                cx,
+                                ("import-track", i),
+                                Cmd::ImportInto(i),
+                                "folder-open",
+                                "Добавить WAV",
+                                PANEL,
+                                true,
+                            ))
+                            .child(button(
+                                cx,
+                                ("record-track", i),
+                                Cmd::RecordInto(i),
+                                "mic",
+                                "Записать",
+                                ROSE,
+                                true,
+                            )),
+                    )
+                });
+        enter(("track-in", i), lane.child(content), 0)
     }
     fn empty(&self, cx: &Context<Self>) -> Div {
         col()
@@ -366,6 +490,15 @@ impl Studio {
                         "Записать звук",
                         PANEL,
                         true,
+                    ))
+                    .child(button(
+                        cx,
+                        "empty-track",
+                        Cmd::AddTrack,
+                        "plus",
+                        "Пустая дорожка",
+                        PANEL,
+                        true,
                     )),
             )
     }
@@ -374,8 +507,12 @@ impl Studio {
         let has = !p.tracks.is_empty();
         let playing = self.player.is_some();
         let selected = p.tracks.get(self.selected);
-        let cut = selected.is_some_and(|t| t.contains_cut(self.cursor));
-        let solo = p.tracks.iter().any(|t| t.solo);
+        let cut = selected.is_some_and(|t| t.cut_at(self.cursor).is_some());
+        let clip = selected.and_then(|t| t.clips.get(self.clip));
+        let bounds = selected
+            .filter(|t| !t.clips.is_empty())
+            .map(|t| t.move_bounds(self.clip));
+        let solo = p.tracks.iter().any(|t| t.solo && !t.clips.is_empty());
         let rate = p.format.rate as f64;
         let tools = row()
             .w_full()
@@ -392,7 +529,7 @@ impl Studio {
                 "skip-back",
                 "",
                 PANEL,
-                has,
+                p.len() > 0,
             ))
             .child(button(
                 cx,
@@ -401,7 +538,7 @@ impl Studio {
                 if playing { "pause" } else { "play" },
                 "",
                 MINT,
-                has,
+                p.len() > 0,
             ))
             .child(
                 label(clock(self.cursor as f64 / rate), 20., TEXT)
@@ -476,14 +613,22 @@ impl Studio {
                 "",
                 "−0,1 с",
                 PANEL,
-                selected.is_some_and(|t| t.start > 0),
+                clip.zip(bounds).is_some_and(|(c, (min, _))| c.start > min),
             ))
-            .child(button(cx, "later", Cmd::Nudge(1), "", "+0,1 с", PANEL, has))
+            .child(button(
+                cx,
+                "later",
+                Cmd::Nudge(1),
+                "",
+                "+0,1 с",
+                PANEL,
+                clip.zip(bounds).is_some_and(|(c, (_, max))| c.start < max),
+            ))
             .child(
                 label(
                     format!(
                         "Начало  {}",
-                        clock(selected.map_or(0, |t| t.start) as f64 / rate)
+                        clock(clip.map_or(0, |t| t.start) as f64 / rate)
                     ),
                     13.,
                     DIM,
@@ -491,8 +636,10 @@ impl Studio {
                 .ml_2(),
             )
             .child(gap())
-            .when(has, |e| e.child(label(p.format.description(), 13., MINT)));
-        let hint = "Перетащите волну для сдвига   ·   Щелчок ставит курсор   ·   Пробел — воспроизведение   ·   S на дорожке — соло";
+            .when(p.len() > 0, |e| {
+                e.child(label(p.format.description(), 13., MINT))
+            });
+        let hint = "Тяните курсор по шкале или за линию   ·   Тяните волну для сдвига   ·   S — разделить   ·   Пробел — воспроизведение";
         col()
             .size_full()
             .child(tools)
@@ -527,5 +674,18 @@ impl Studio {
                     )
             })
             .child(footer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::frame_at;
+
+    #[test]
+    fn seeking_clamps_to_the_ruler_and_rounds_to_frames() {
+        assert_eq!(frame_at(-5., 100., 1100), 0);
+        assert_eq!(frame_at(50., 100., 1100), 550);
+        assert_eq!(frame_at(50.5, 100., 1100), 556);
+        assert_eq!(frame_at(105., 100., 1100), 1100);
     }
 }

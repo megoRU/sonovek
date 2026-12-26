@@ -158,7 +158,7 @@ impl Studio {
         let raw = input.is_some_and(|i| i.raw);
         let stereo = input.is_some_and(|i| i.stereo);
         let f = self.format;
-        let has = !self.project.tracks.is_empty();
+        let has = self.project.len() > 0;
         let multiple = self.inputs.len() > 1;
         let name = input
             .map(|i| i.name.clone())

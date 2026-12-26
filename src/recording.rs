@@ -144,8 +144,10 @@ impl Sink {
             result?;
             anyhow::bail!("Микрофон не передал данные");
         }
-        if let Err(e) = result {
-            self.warning = Some(format!("Запись прервана. {e:#}"));
+        if result.is_err() {
+            self.warning = Some(
+                "Запись прервалась. Полученный звук добавлен в проект. Проверьте микрофон.".into(),
+            );
         }
         let mut frames = resample(
             std::mem::take(&mut self.frames),

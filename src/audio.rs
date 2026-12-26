@@ -70,7 +70,8 @@ pub fn resample(input: Vec<Frame>, from: u32, to: u32) -> Result<Vec<Frame>> {
     // must be even so the sinc center and output_delay() describe the same instant.
     let output_period = (to / gcd(from, to)) as usize;
     let chunk = 2048_usize.next_multiple_of(2 * output_period);
-    let mut fft = FftFixedInOut::<f32>::new(from as usize, to as usize, chunk, 2)?;
+    let mut fft = FftFixedInOut::<f32>::new(from as usize, to as usize, chunk, 2)
+        .context("Не удалось настроить пересчёт частоты звука")?;
     let mut src = fft.input_buffer_allocate(true);
     let mut dst = fft.output_buffer_allocate(true);
     let mut result = Vec::with_capacity(frames);
@@ -83,7 +84,9 @@ pub fn resample(input: Vec<Frame>, from: u32, to: u32) -> Result<Vec<Frame>> {
             src[0][i] = frame[0];
             src[1][i] = frame[1];
         }
-        let (used, written) = fft.process_into_buffer(&src, &mut dst, None)?;
+        let (used, written) = fft
+            .process_into_buffer(&src, &mut dst, None)
+            .context("Не удалось пересчитать частоту звука")?;
         read += used;
         let end = written.min(skip + frames - result.len());
         result.extend((skip..end).map(|i| [dst[0][i], dst[1][i]]));
@@ -92,17 +95,23 @@ pub fn resample(input: Vec<Frame>, from: u32, to: u32) -> Result<Vec<Frame>> {
     Ok(result)
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Track {
     pub name: String,
-    samples: Arc<Vec<Frame>>,
-    peaks: Arc<Vec<Vec<f32>>>,
-    pub start: usize,
-    pub offset: usize,
-    pub len: usize,
+    // Sorted, non-overlapping clips share the lane's mixer controls.
+    pub clips: Vec<Clip>,
     pub gain_db: i32,
     pub muted: bool,
     pub solo: bool,
+}
+
+#[derive(Clone)]
+pub struct Clip {
+    samples: Arc<Vec<Frame>>,
+    peaks: Arc<Vec<Vec<f32>>>,
+    pub start: usize,
+    offset: usize,
+    pub len: usize,
 }
 
 impl Track {
@@ -124,20 +133,50 @@ impl Track {
         }
         Ok(Self {
             name,
-            len: samples.len(),
-            samples: Arc::new(samples),
-            peaks: Arc::new(peaks),
-            start: 0,
-            offset: 0,
-            gain_db: 0,
-            muted: false,
-            solo: false,
+            clips: vec![Clip {
+                len: samples.len(),
+                samples: Arc::new(samples),
+                peaks: Arc::new(peaks),
+                start: 0,
+                offset: 0,
+            }],
+            ..Self::default()
         })
     }
     pub fn end(&self) -> usize {
+        self.clips.last().map_or(0, Clip::end)
+    }
+    pub fn clip_at(&self, frame: usize) -> Option<usize> {
+        let i = self.clips.partition_point(|c| c.end() <= frame);
+        self.clips.get(i).filter(|c| c.start <= frame).map(|_| i)
+    }
+    pub fn cut_at(&self, frame: usize) -> Option<usize> {
+        self.clip_at(frame).filter(|&i| self.clips[i].start < frame)
+    }
+    pub fn split(&mut self, frame: usize) -> Option<usize> {
+        let i = self.cut_at(frame)?;
+        let mut right = self.clips[i].clone();
+        right.trim_start(frame);
+        self.clips[i].trim_end(frame);
+        self.clips.insert(i + 1, right);
+        Some(i + 1)
+    }
+    pub fn move_bounds(&self, i: usize) -> (usize, usize) {
+        let min = if i == 0 { 0 } else { self.clips[i - 1].end() };
+        let max = self.clips.get(i + 1).map_or(usize::MAX, |c| c.start) - self.clips[i].len;
+        (min, max)
+    }
+    pub fn move_clip(&mut self, i: usize, start: usize) {
+        let (min, max) = self.move_bounds(i);
+        self.clips[i].start = start.clamp(min, max);
+    }
+}
+
+impl Clip {
+    pub fn end(&self) -> usize {
         self.start + self.len
     }
-    pub fn contains_cut(&self, at: usize) -> bool {
+    fn contains_cut(&self, at: usize) -> bool {
         self.start < at && at < self.end()
     }
     pub fn trim_start(&mut self, at: usize) {
@@ -183,16 +222,23 @@ impl Project {
     pub fn len(&self) -> usize {
         self.tracks.iter().map(Track::end).max().unwrap_or(0)
     }
-    pub fn add(&mut self, track: Track, format: Format) {
-        if self.tracks.is_empty() {
+    pub fn add(&mut self, track: Track, format: Format, target: Option<usize>) -> usize {
+        if self.len() == 0 {
             self.format = format;
         }
         self.format.channels = self.format.channels.max(format.channels);
         self.format.bits = self.format.bits.max(format.bits);
+        if let Some(i) = target.filter(|&i| self.tracks.get(i).is_some_and(|t| t.clips.is_empty()))
+        {
+            self.tracks[i].name = track.name;
+            self.tracks[i].clips = track.clips;
+            return i;
+        }
         self.tracks.push(track);
+        self.tracks.len() - 1
     }
     fn gains(&self) -> impl Iterator<Item = f32> {
-        let solo = self.tracks.iter().any(|t| t.solo);
+        let solo = self.tracks.iter().any(|t| t.solo && !t.clips.is_empty());
         self.tracks.iter().map(move |t| {
             if t.muted || (solo && !t.solo) {
                 0.
@@ -210,13 +256,38 @@ impl Mix {
     pub fn frame(&self, at: usize) -> Frame {
         let mut sum = [0.; 2];
         for (t, gain) in &self.0 {
-            if at >= t.start && at < t.end() {
-                let s = t.samples[t.offset + at - t.start];
+            if *gain != 0.
+                && let Some(i) = t.clip_at(at)
+            {
+                let clip = &t.clips[i];
+                let s = clip.samples[clip.offset + at - clip.start];
                 sum[0] += s[0] * gain;
                 sum[1] += s[1] * gain;
             }
         }
         sum
+    }
+}
+
+fn output_device() -> Result<(cpal::Device, cpal::SupportedStreamConfig)> {
+    let host = cpal::default_host();
+    let device = host
+        .default_output_device()
+        .context("Нет устройства вывода")?;
+    match device.default_output_config() {
+        Ok(config) => Ok((device, config)),
+        // CPAL 0.18 uses ActivateAudioInterfaceAsync for the WASAPI default
+        // device, which can fail with RPC_E_CHANGED_MODE. Resolving the same
+        // endpoint by ID uses IMMDevice::Activate for both config and stream.
+        #[cfg(windows)]
+        Err(error) if error.kind() == cpal::ErrorKind::BackendError => {
+            let endpoint = host.device_by_id(&device.id()?).context(error)?;
+            let config = endpoint
+                .default_output_config()
+                .context("Не удалось получить формат устройства вывода")?;
+            Ok((endpoint, config))
+        }
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -272,10 +343,7 @@ impl Playback {
         levels: Arc<[AtomicU32]>,
         tx: mpsc::Sender<anyhow::Error>,
     ) -> Result<cpal::Stream> {
-        let device = cpal::default_host()
-            .default_output_device()
-            .context("Нет устройства вывода")?;
-        let config = device.default_output_config()?;
+        let (device, config) = output_device()?;
         match config.sample_format() {
             SampleFormat::F32 => Self::open::<f32>(device, config, project, position, levels, tx),
             SampleFormat::I16 => Self::open::<i16>(device, config, project, position, levels, tx),
@@ -341,15 +409,118 @@ impl Playback {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires a Windows audio output device"]
+    fn wasapi_playback_advances_cursor() -> Result<()> {
+        use std::time::{Duration, Instant};
+
+        let mut project = Project::default();
+        let format = Format::default();
+        let silence = vec![[0.; 2]; format.rate as usize / 10];
+        project.add(Track::new("Silence".into(), silence)?, format, None);
+        let player = Playback::start(&project, 0)?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while player.cursor.load(Ordering::Relaxed) == 0 {
+            match player.errors.recv_timeout(Duration::from_millis(20)) {
+                Ok(error) => return Err(error),
+                Err(mpsc::RecvTimeoutError::Disconnected) => anyhow::bail!("Playback stopped"),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    ensure!(Instant::now() < deadline, "Playback cursor stalled");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn split_keeps_one_lane_and_preserves_every_sample() -> Result<()> {
+        let mut project = Project::default();
+        let mut track = Track::new("Take".into(), vec![[0.1; 2], [0.2; 2], [0.3; 2], [0.4; 2]])?;
+        track.clips[0].start = 4;
+        track.clips[0].trim_start(5);
+        track.solo = true;
+        track.gain_db = -3;
+        project.add(track, Format::default(), None);
+        let before = project.mix();
+        let track = &mut project.tracks[0];
+        assert_eq!(track.split(5), None);
+        assert_eq!(track.split(8), None);
+        assert_eq!(track.split(6), Some(1));
+        assert_eq!(track.split(6), None);
+        assert_eq!(track.split(7), Some(2));
+        assert_eq!(track.clips.len(), 3);
+        assert_eq!(track.clip_at(6), Some(1));
+        assert_eq!(track.clip_at(8), None);
+        assert_eq!(project.tracks.len(), 1);
+        let after = project.mix();
+        for at in 0..=8 {
+            assert_eq!(after.frame(at), before.frame(at));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn moving_and_deleting_clips_preserves_their_neighbours() -> Result<()> {
+        let mut p = Project::default();
+        let mut t = Track::new("Take".into(), vec![[0.1; 2], [0.2; 2], [0.3; 2]])?;
+        t.split(1);
+        t.split(2);
+        t.move_clip(2, 5);
+        t.move_clip(1, 0);
+        assert_eq!(t.clips[1].start, 1);
+        t.move_clip(1, 10);
+        assert_eq!(t.clips[1].start, 4);
+        assert_eq!(t.clip_at(3), None);
+        assert_eq!(t.split(3), None);
+        t.clips.remove(1);
+        p.add(t, Format::default(), None);
+        assert_eq!(p.len(), 6);
+        let mix = p.mix();
+        assert_eq!(mix.frame(0), [0.1; 2]);
+        assert_eq!(mix.frame(4), [0.; 2]);
+        assert_eq!(mix.frame(5), [0.3; 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn filling_empty_tracks_preserves_controls_and_existing_audio() -> Result<()> {
+        let mut p = Project::default();
+        p.tracks.push(Track {
+            muted: true,
+            ..Track::default()
+        });
+        assert_eq!(p.len(), 0);
+        assert_eq!(p.mix().frame(0), [0.; 2]);
+        let format = Format {
+            rate: 44100,
+            bits: 16,
+            channels: 2,
+        };
+        let t = Track::new("Audio".into(), vec![[0.5; 2]; 4])?;
+        assert_eq!(p.add(t.clone(), format, Some(0)), 0);
+        assert_eq!(p.format, format);
+        assert_eq!(p.len(), 4);
+        assert!(p.tracks[0].muted);
+        assert_eq!(p.add(t, format, Some(0)), 1);
+        p.tracks.push(Track {
+            solo: true,
+            ..Track::default()
+        });
+        assert_eq!(p.mix().frame(0), [0.5; 2]);
+        Ok(())
+    }
+
     #[test]
     fn trims_keep_timeline_and_mix_respects_solo() {
         let mut a = Track::new("A".into(), vec![[0.1; 2], [0.2; 2], [0.3; 2]]).unwrap();
-        a.start = 2;
-        a.trim_start(3);
-        a.trim_end(4);
+        a.clips[0].start = 2;
+        a.clips[0].trim_start(3);
+        a.clips[0].trim_end(4);
         let mut p = Project::default();
-        p.add(a.clone(), Format::default());
-        p.add(a, Format::default());
+        p.add(a.clone(), Format::default(), None);
+        p.add(a, Format::default(), None);
         assert_eq!(p.len(), 4);
         assert_eq!(p.mix().frame(2), [0.; 2]);
         assert_eq!(p.mix().frame(3), [0.4; 2]);
