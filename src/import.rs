@@ -41,7 +41,13 @@ mod tests {
             assert_eq!(format.channels, 2);
             assert_eq!(format.rate, 44100);
             let seconds = track.end() as f64 / f64::from(format.rate);
-            assert!((0.23..0.36).contains(&seconds), "{file}: {seconds} s");
+            if cfg!(target_os = "macos") && file.ends_with(".m4a") {
+                // This fixture has 11 AAC packets of 1024 frames and no edit list.
+                // Core Audio can discard the default 2112 priming frames.
+                assert!((9152..=11264).contains(&track.end()), "{file}: {seconds} s");
+            } else {
+                assert!((0.23..0.36).contains(&seconds), "{file}: {seconds} s");
+            }
             let (resampled, converted) = read(&path, Some(48000))?;
             assert_eq!(converted.rate, 48000);
             assert_eq!(resampled.end(), (track.end() * 48000 + 22050) / 44100);

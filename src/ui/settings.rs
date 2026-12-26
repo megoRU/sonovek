@@ -47,9 +47,7 @@ impl Studio {
         let task = cx.background_executor().spawn(async move {
             match previous {
                 Status::Available(release) => update::download(release),
-                Status::Ready(release, file) => {
-                    update::install(release, file).map(|_| Status::Installing)
-                }
+                Status::Ready(release, file) => update::install(release, file),
                 _ => update::check(),
             }
         });
@@ -61,7 +59,11 @@ impl Studio {
                     s.busy = None;
                 }
                 match result {
-                    Ok(Status::Installing) => cx.quit(),
+                    Ok(Status::Installed(Some(path))) => {
+                        cx.set_restart_path(path);
+                        cx.restart();
+                    }
+                    Ok(Status::Installed(None)) => cx.quit(),
                     Ok(status) => s.update = status,
                     Err(error) => {
                         let message = update::message(error);
@@ -81,7 +83,7 @@ impl Studio {
         let (glyph, text, color) = match self.update {
             Status::Checking => ("", "Проверка…", PANEL),
             Status::Downloading => ("", "Скачивание…", PANEL),
-            Status::Installing => ("", "Установка…", PANEL),
+            Status::Installing | Status::Installed(_) => ("", "Установка…", PANEL),
             Status::Available(_) if self.page == Page::Home => {
                 ("download", "Доступно обновление", MINT)
             }
@@ -117,7 +119,9 @@ impl Studio {
             Status::Available(r) => (format!("Доступна версия {}", r.version), MINT),
             Status::Downloading => ("Скачиваем и проверяем установщик…".into(), DIM),
             Status::Ready(r, _) => (format!("Версия {} готова к установке", r.version), MINT),
-            Status::Installing => ("Sonovek перезапустится автоматически".into(), DIM),
+            Status::Installing | Status::Installed(_) => {
+                ("Sonovek перезапустится автоматически".into(), DIM)
+            }
             Status::Failed(message) => (message.to_string(), ROSE),
         };
         let panel = col()

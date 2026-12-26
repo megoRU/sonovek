@@ -2,16 +2,17 @@
 
 # <img src="assets/sonovek.svg" width="36" height="36" alt=""> Sonovek
 
-[![Версия проекта](https://img.shields.io/badge/version-v0.1.2-007ec6?style=flat-square)](https://github.com/megoRU/sonovek/releases)
+[![Версия проекта](https://img.shields.io/github/v/release/megoRU/sonovek?style=flat-square&color=007ec6)](https://github.com/megoRU/sonovek/releases/latest)
 [![Загрузки](https://img.shields.io/github/downloads/megoRU/sonovek/total?style=flat-square&color=4c1)](https://github.com/megoRU/sonovek/releases)
 [![Звёзды на GitHub](https://img.shields.io/github/stars/megoRU/sonovek?style=flat-square&color=007ec6)](https://github.com/megoRU/sonovek/stargazers)
 [![Лицензия GNU GPL v3](https://img.shields.io/github/license/megoRU/sonovek?style=flat-square&color=fe7d37)](LICENSE)
 [![Интерфейс на GPUI](https://img.shields.io/badge/UI-GPUI-7057d9?style=flat-square)](https://www.gpui.rs/)
 
-**Многодорожечный аудиоредактор для Windows**<br>
+**Многодорожечный аудиоредактор для Windows и macOS**<br>
 Запишите голос с микрофона, добавьте музыку и сведите дорожки в WAV или MP3.
 
-[![Скачать Sonovek v0.1.2 для Windows x64](https://img.shields.io/badge/Скачать%20v0.1.2-Windows%20x64-0078D4?style=for-the-badge)](https://github.com/megoRU/sonovek/releases/download/v0.1.2/Sonovek-0.1.2-x64-Setup.exe)
+[![Скачать Sonovek v0.1.3 для Windows x64](https://img.shields.io/badge/Скачать%20v0.1.3-Windows%20x64-0078D4?style=for-the-badge)](https://github.com/megoRU/sonovek/releases/download/v0.1.3/Sonovek-0.1.3-x64-Setup.exe)
+[![Скачать Sonovek v0.1.3 для macOS Apple Silicon](https://img.shields.io/badge/Скачать%20v0.1.3-macOS%20Apple%20Silicon-222222?style=for-the-badge)](https://github.com/megoRU/sonovek/releases/download/v0.1.3/Sonovek-0.1.3-macos-arm64.dmg)
 
 [Все версии](https://github.com/megoRU/sonovek/releases) · [Установка](#установка) · [Горячие клавиши](#горячие-клавиши) · [Для разработчиков](docs/development.md)
 

@@ -39,18 +39,25 @@ function minisign(bytes, name) {
   return document;
 }
 
-const name = "Sonovek-" + version + "-x64-Setup.exe";
-const file = readFileSync("dist/" + name);
-const url = "https://github.com/megoRU/sonovek/releases/download/v" + version + "/" + name;
+const packages = [
+  ["Sonovek-" + version + "-x64-Setup.exe", "windows", "x86_64", "exe"],
+  ["Sonovek-" + version + "-macos-arm64.dmg", "macos", "arm64", "dmg"],
+];
+const assets = packages.map(([name, os, arch, format]) => {
+  const file = readFileSync("dist/" + name);
+  return {
+    name,
+    url: "https://github.com/megoRU/sonovek/releases/download/v" + version + "/" + name,
+    os, arch, format, size: file.length,
+    sha256: createHash("sha256").update(file).digest("hex"),
+    signature: minisign(file, name),
+  };
+});
 const manifest = {
   schema_version: 1,
   app_id: "com.sonovek.studio",
   version,
-  assets: [{
-    name, url, os: "windows", arch: "x86_64", format: "exe", size: file.length,
-    sha256: createHash("sha256").update(file).digest("hex"),
-    signature: minisign(file, name),
-  }],
+  assets,
 };
 const body = Buffer.from(JSON.stringify(manifest, null, 2) + "\n");
 writeFileSync("dist/latest.json", body);
