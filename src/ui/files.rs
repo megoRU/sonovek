@@ -87,6 +87,21 @@ fn overlay(panel: Div) -> Div {
 }
 
 impl Studio {
+    pub(super) fn can_export(&self) -> bool {
+        self.busy.is_none()
+            && if self.session.is_some() {
+                self.recorder
+                    .as_ref()
+                    .is_some_and(|rec| rec.live.frames > 0)
+            } else {
+                self.project.len() > 0
+            }
+    }
+
+    pub(super) fn open_export(&mut self) {
+        self.show_dialog(Dialog::Export(ExportSettings::new(self.project.format)));
+    }
+
     pub(super) fn project_dialog(&self, cx: &Context<Self>) -> Div {
         let actions = [
             ("save-project", Cmd::SaveProject, "save", "Сохранить", MINT),
@@ -217,25 +232,34 @@ impl Studio {
         };
         let kbps = if wav { f.bitrate() } else { f64::from(s.kbps) };
         let seconds = self.project.len() as f64 / f64::from(self.project.format.rate);
-        let panel = file_panel("Экспорт аудио", cx)
-            .child(formats)
-            .child(rate)
-            .child(channels)
-            .child(quality)
-            .child(label(
-                format!(
-                    "{kbps:.1} кбит/с   ·   {}   ·   ≈ {:.2} МБ",
-                    clock(seconds),
-                    kbps * seconds / 8000.
-                ),
-                13.,
-                DIM,
-            ))
-            .child(
-                row()
-                    .justify_end()
-                    .gap_2()
-                    .child(button(
+        let recording = self.recorder.is_some();
+        let panel = file_panel(
+            if recording {
+                "Экспорт записи"
+            } else {
+                "Экспорт аудио"
+            },
+            cx,
+        )
+        .child(formats)
+        .child(rate)
+        .child(channels)
+        .child(quality)
+        .child(label(
+            format!(
+                "{kbps:.1} кбит/с   ·   {}   ·   ≈ {:.2} МБ",
+                clock(seconds),
+                kbps * seconds / 8000.
+            ),
+            13.,
+            DIM,
+        ))
+        .child(
+            row()
+                .justify_end()
+                .gap_2()
+                .when(!recording, |el| {
+                    el.child(button(
                         cx,
                         "save-copy",
                         Cmd::SaveProjectAs,
@@ -244,26 +268,27 @@ impl Studio {
                         PANEL,
                         true,
                     ))
-                    .child(gap())
-                    .child(button(
-                        cx,
-                        "cancel-export",
-                        Cmd::Dismiss,
-                        "",
-                        "Отмена",
-                        PANEL,
-                        true,
-                    ))
-                    .child(button(
-                        cx,
-                        "export-file",
-                        Cmd::Confirm,
-                        "download",
-                        "Экспортировать…",
-                        MINT,
-                        true,
-                    )),
-            );
+                })
+                .child(gap())
+                .child(button(
+                    cx,
+                    "cancel-export",
+                    Cmd::Dismiss,
+                    "",
+                    "Отмена",
+                    PANEL,
+                    true,
+                ))
+                .child(button(
+                    cx,
+                    "export-file",
+                    Cmd::Confirm,
+                    "download",
+                    "Экспортировать…",
+                    MINT,
+                    true,
+                )),
+        );
         overlay(panel)
     }
 
@@ -337,7 +362,11 @@ impl Studio {
         } else {
             "Сохранение проекта…"
         });
-        let project = self.project.clone();
+        let mut project = self.project.clone();
+        if export.is_some() && self.recorder.is_some() {
+            // Match recorder playback even when this lane is muted in the mix.
+            project.tracks[0].muted = false;
+        }
         let extension = export.map_or("sonovek", ExportSettings::extension);
         let current = self.project_path.clone();
         let picker = if save_as || current.is_none() {

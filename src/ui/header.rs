@@ -120,6 +120,9 @@ impl Studio {
             })
             .when(editor, |el| {
                 el.child(enter("editor-actions", self.editor_actions(cx), 0))
+            })
+            .when(self.page == Page::Recording, |el| {
+                el.child(self.export_button(cx).mr_4())
             });
         #[cfg(windows)]
         let bar = bar.when(!window.is_fullscreen(), |el| {
@@ -152,15 +155,19 @@ impl Studio {
                 true,
             ))
             .child(button(cx, "setup", Cmd::Setup, "mic", "Запись", ROSE, true))
-            .child(button(
-                cx,
-                "export",
-                Cmd::Export,
-                "download",
-                "Экспорт",
-                MINT,
-                self.project.len() > 0,
-            ))
+            .child(self.export_button(cx))
+    }
+
+    fn export_button(&self, cx: &Context<Self>) -> Control {
+        button(
+            cx,
+            "export",
+            Cmd::Export,
+            "download",
+            "Экспорт",
+            MINT,
+            self.can_export(),
+        )
     }
 }
 

@@ -1,5 +1,13 @@
 use super::*;
 
+#[derive(Default)]
+pub(super) enum AfterTake {
+    #[default]
+    Pause,
+    Export,
+    Finish,
+}
+
 // A recording has its own one-track project and history. Audio buffers are
 // shared with the editor until the user commits or discards the whole session.
 pub(super) struct Recorder {
@@ -11,7 +19,7 @@ pub(super) struct Recorder {
     pub history_truncated: bool,
     selection: Option<std::ops::Range<usize>>,
     zoom: Option<editor::View>,
-    finish: bool,
+    after_take: AfterTake,
     // A pointer gesture can move the edit cursor before the audio worker
     // finishes. Keep the original destination and undo position until then.
     pub pending_take: Option<(usize, usize)>,
@@ -22,7 +30,6 @@ pub(super) struct Recorder {
 pub(super) struct LiveWave {
     pub frames: usize,
     pub peaks: Vec<f32>,
-    pub level: f32,
     ticks: usize,
     scale: u32,
 }
@@ -32,7 +39,6 @@ impl LiveWave {
     // audio uses the editor's full-resolution peak cache.
     fn push(&mut self, frames: usize, level: f32) {
         self.frames = frames;
-        self.level = level;
         let mut i = self.ticks >> self.scale;
         if i == 4096 {
             for j in 0..2048 {
@@ -91,7 +97,7 @@ impl Studio {
             history_truncated: false,
             selection: self.effects.selection.take(),
             zoom: self.zoom.take(),
-            finish: false,
+            after_take: AfterTake::Pause,
             pending_take: None,
             live: LiveWave::default(),
         });
@@ -114,9 +120,9 @@ impl Studio {
         ));
     }
 
-    pub(super) fn end_take(&mut self, finish: bool) {
+    pub(super) fn end_take(&mut self, after_take: AfterTake) {
         if let (Some(rec), Some(session)) = (&mut self.recorder, &self.session) {
-            rec.finish = finish;
+            rec.after_take = after_take;
             session.control.stop.store(true, Relaxed);
             self.busy = Some("Подготовка записи…");
         }
@@ -127,13 +133,12 @@ impl Studio {
             && let Some(rec) = &mut self.recorder
         {
             rec.pending_take = Some((self.cursor, self.clip));
-            self.end_take(false);
+            self.end_take(AfterTake::Pause);
         }
     }
 
     fn clamp_recording_selection(&mut self) {
         let len = self.project.len();
-        self.cursor = self.cursor.min(len);
         self.clip = self.project.tracks[0]
             .clip_at(self.cursor)
             .unwrap_or_else(|| self.project.tracks[0].clips.len().saturating_sub(1));
@@ -203,7 +208,7 @@ impl Studio {
                     self.session = None;
                     self.busy = None;
                     rec.live = LiveWave::default();
-                    let finish = std::mem::take(&mut rec.finish);
+                    let after_take = std::mem::take(&mut rec.after_take);
                     let pending = rec.pending_take.take();
                     match result {
                         Err(e) => {
@@ -238,8 +243,10 @@ impl Studio {
                                 self.effects.selection = selection;
                                 self.clamp_recording_selection();
                             }
-                            if finish {
-                                self.leave_recorder(true);
+                            match after_take {
+                                AfterTake::Finish => self.leave_recorder(true),
+                                AfterTake::Export if warning.is_none() => self.open_export(),
+                                _ => {}
                             }
                             if let Some(warning) = warning {
                                 self.error(warning);
@@ -270,6 +277,6 @@ mod tests {
         assert_eq!(live.frames, 20000 * 960);
         assert!(live.peaks.len() <= 4096);
         assert_eq!(live.peaks[0], 1.);
-        assert_eq!(live.level, 0.1);
+        assert_eq!(live.peaks.last(), Some(&0.1));
     }
 }

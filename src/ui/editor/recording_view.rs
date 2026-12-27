@@ -63,9 +63,6 @@ impl Wave {
                             clip.peak(local, last - clip.start) * clip.fade_gain(local) * gain;
                         draw_bar(&mut b, i as f32, 1., h, level);
                     }
-                    if !compact && self.live.frames == 0 {
-                        draw_fades(&mut b, clip, view, rgb(MINT));
-                    }
                 }
                 if self.live.frames > 0 {
                     let left = x(self.start);
@@ -156,7 +153,6 @@ impl Studio {
         let active = self.session.is_some();
         let playing = self.player.is_some();
         let live = &self.recorder.as_ref().unwrap().live;
-        let level = live.level;
         let (state, color) = if active && live.frames == 0 {
             ("Подключение…", DIM)
         } else if active && self.playhead() < self.project.len() {
@@ -170,19 +166,6 @@ impl Studio {
         } else {
             ("Пауза", DIM)
         };
-        let meter = row().gap(px(2.)).children((0..32).map(|i| {
-            let db = -60. + 60. * (i + 1) as f32 / 32.;
-            let color = if level < 10f32.powf(db / 20.) {
-                LINE
-            } else if db > -3. {
-                ROSE
-            } else if db > -12. {
-                0xf6ca7c
-            } else {
-                MINT
-            };
-            div().w(px(4.)).h(px(16.)).rounded(px(1.)).bg(rgb(color))
-        }));
         row()
             .h(px(70.))
             .flex_none()
@@ -193,19 +176,6 @@ impl Studio {
             .bg(rgb(SURFACE))
             .child(div().size(px(9.)).rounded_full().bg(rgb(color)))
             .child(bold(state, 14., color).w(px(130.)))
-            .child(meter)
-            .child(
-                label(
-                    if level > 0. {
-                        format!("{:.1} дБ", 20. * level.log10())
-                    } else {
-                        "−∞ дБ".into()
-                    },
-                    12.,
-                    DIM,
-                )
-                .font_family(MONO_FONT),
-            )
             .child(gap())
             .child(button(
                 cx,
@@ -291,7 +261,7 @@ impl Studio {
                     );
                     s.player = None;
                     s.effects.selection = None;
-                    s.cursor = frame.min(s.seek_limit());
+                    s.cursor = frame;
                     s.clip = s.project.tracks[0].clip_at(s.cursor).unwrap_or(0);
                     if let Some(view) = &mut s.zoom {
                         view.start = s

@@ -12,6 +12,7 @@ mod settings;
 use dialog::Dialog;
 use editor::Drag;
 use motion::{Control, control, enter, spring};
+use recorder::AfterTake;
 
 use crate::{
     audio::{Format, Playback, Project, Track},
@@ -454,7 +455,12 @@ impl Studio {
         if self.busy.is_some() {
             return;
         }
-        if self.session.is_some() && !matches!(cmd, Cmd::Pause | Cmd::Stop | Cmd::CancelRecording) {
+        if self.session.is_some()
+            && !matches!(
+                cmd,
+                Cmd::Pause | Cmd::Stop | Cmd::CancelRecording | Cmd::Export
+            )
+        {
             return;
         }
         self.note = None;
@@ -514,9 +520,9 @@ impl Studio {
             Cmd::Record | Cmd::RecordSelected if !self.inputs.is_empty() => {
                 self.open_recorder(matches!(cmd, Cmd::RecordSelected));
             }
-            Cmd::Pause if self.session.is_some() => self.end_take(false),
+            Cmd::Pause if self.session.is_some() => self.end_take(AfterTake::Pause),
             Cmd::Pause if self.recorder.is_some() => self.start_take(),
-            Cmd::Stop if self.session.is_some() => self.end_take(true),
+            Cmd::Stop if self.session.is_some() => self.end_take(AfterTake::Finish),
             Cmd::Stop if self.recorder.is_some() => self.leave_recorder(true),
             Cmd::CancelRecording if self.recorder.is_some() => {
                 self.show_dialog(Dialog::CancelRecording);
@@ -540,9 +546,13 @@ impl Studio {
             Cmd::SaveProject | Cmd::SaveProjectAs => {
                 self.save_file(None, matches!(cmd, Cmd::SaveProjectAs), cx)
             }
-            Cmd::Export if self.project.len() > 0 => self.show_dialog(Dialog::Export(
-                files::ExportSettings::new(self.project.format),
-            )),
+            Cmd::Export if self.can_export() => {
+                if self.session.is_some() {
+                    self.end_take(AfterTake::Export);
+                } else {
+                    self.open_export();
+                }
+            }
             Cmd::Rewind => {
                 self.player = None;
                 if self.recorder.is_some() {
@@ -747,7 +757,7 @@ impl Studio {
             (Page::Recording | Page::Editor, "delete", _) => Cmd::Remove,
             (Page::Editor, "s", true) if e.keystroke.modifiers.shift => Cmd::SaveProjectAs,
             (Page::Editor, "s", true) => Cmd::SaveProject,
-            (Page::Editor, "e", true) => Cmd::Export,
+            (Page::Recording | Page::Editor, "e", true) => Cmd::Export,
             (Page::Recording | Page::Editor, "s", false) => Cmd::Split,
             (Page::Recording | Page::Editor, "z", true) if e.keystroke.modifiers.shift => Cmd::Redo,
             (Page::Recording | Page::Editor, "z", true) => Cmd::Undo,

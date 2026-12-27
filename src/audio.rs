@@ -762,6 +762,23 @@ mod tests {
     }
 
     #[test]
+    fn recording_beyond_the_end_keeps_the_gap_silent() -> Result<()> {
+        let mut project = Project::default();
+        let original = Track::new("Voice".into(), vec![[0.25; 2]; 4])?;
+        project.add(original, Format::default(), None);
+        let take = Track::new("Take".into(), vec![[0.5; 2]; 2])?;
+        project.tracks[0].overwrite(7, take.clips[0].clone());
+        let mix = project.mix();
+        assert_eq!(project.len(), 9);
+        assert_eq!(mix.frame(3), [0.25; 2]);
+        for i in 4..7 {
+            assert_eq!(mix.frame(i), [0.; 2]);
+        }
+        assert_eq!(mix.frame(7), [0.5; 2]);
+        Ok(())
+    }
+
+    #[test]
     fn punch_in_and_delete_match_sample_edits_at_every_boundary() -> Result<()> {
         let mut original = Project::default();
         let mut track = Track::new(

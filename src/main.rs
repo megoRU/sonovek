@@ -23,6 +23,7 @@ gpui_kit_assets::icon_assets!(
     Icons,
     [
         ArrowLeft,
+        ArrowRight,
         ArrowUpRight,
         AudioLines,
         ChevronLeft,

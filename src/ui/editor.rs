@@ -177,6 +177,13 @@ fn frame_at(x: f32, width: f32, span: usize) -> usize {
     ((x / width.max(1.)).clamp(0., 1.) * span as f32).round() as usize
 }
 
+// A cursor can sit past the final sample, but edits and previews must
+// only cover the existing audio timeline.
+fn selection_range(anchor: usize, cursor: usize, end: usize) -> Option<std::ops::Range<usize>> {
+    let range = anchor.min(cursor)..anchor.max(cursor).min(end);
+    (!range.is_empty()).then_some(range)
+}
+
 impl Studio {
     fn playhead(&self) -> usize {
         self.recorder.as_ref().map_or(self.cursor, |rec| {
@@ -184,8 +191,12 @@ impl Studio {
         })
     }
 
-    fn seek_limit(&self) -> usize {
-        if self.session.is_some() {
+    fn audio_end(&self) -> usize {
+        if self
+            .recorder
+            .as_ref()
+            .is_some_and(|rec| rec.live.frames > 0)
+        {
             self.project.len().max(self.playhead())
         } else {
             self.project.len()
@@ -213,9 +224,8 @@ impl Studio {
             // Keep the ruler stable between updates. Expand only when the
             // take outgrows the current time window.
             let unit = 6 * self.project.format.rate as usize;
-            return self
-                .project
-                .len()
+            let end = self.audio_end();
+            return (end + end / 20)
                 .max(self.playhead())
                 .div_ceil(unit)
                 .next_power_of_two()
@@ -287,8 +297,12 @@ impl Studio {
         let bounds = self.timeline.get();
         let x = (position - bounds.origin.x).as_f32();
         let view = self.view_range();
-        self.cursor = (view.start + frame_at(x, bounds.size.width.as_f32(), view.span))
-            .min(self.seek_limit());
+        let frame = view.start + frame_at(x, bounds.size.width.as_f32(), view.span);
+        self.cursor = if self.recorder.is_some() {
+            frame
+        } else {
+            frame.min(self.project.len())
+        };
         if let Some(i) = self.project.tracks[self.selected].clip_at(self.cursor) {
             self.clip = i;
         }
@@ -538,15 +552,16 @@ impl Studio {
 
     fn extend_selection(&mut self, anchor: usize, position: Pixels) {
         self.seek(position);
-        let anchor = anchor.min(self.seek_limit());
-        let range = anchor.min(self.cursor)..anchor.max(self.cursor);
+        let range = selection_range(anchor, self.cursor, self.audio_end());
+        self.effects.selection = range;
         if self.recorder.is_some() {
-            self.cursor = range.start;
+            if let Some(range) = &self.effects.selection {
+                self.cursor = range.start;
+            }
             self.clip = self.project.tracks[0]
                 .clip_at(self.cursor)
                 .unwrap_or(self.clip);
         }
-        self.effects.selection = (!range.is_empty()).then_some(range);
     }
     fn ruler(&self, cx: &Context<Self>) -> Div {
         let view = self.view_range();
@@ -879,7 +894,7 @@ impl Studio {
                     .iter()
                     .enumerate()
                     .filter(|(_, clip)| {
-                        self.session.is_none()
+                        self.recorder.is_none()
                             && clip.end() > view.start
                             && clip.start < view.start + view.span
                     })
@@ -1086,7 +1101,7 @@ impl Studio {
             )
             .child(
                 label(
-                    format!("/ {}", clock(p.len().max(self.playhead()) as f64 / rate)),
+                    format!("/ {}", clock(self.audio_end() as f64 / rate)),
                     13.,
                     DIM,
                 )
@@ -1279,7 +1294,18 @@ impl Studio {
 
 #[cfg(test)]
 mod tests {
-    use super::{View, frame_at};
+    use super::{View, frame_at, selection_range};
+
+    #[test]
+    fn empty_tail_is_seekable_but_not_part_of_an_edit() {
+        let cursor = frame_at(500., 600., 288_000);
+        assert_eq!(cursor, 240_000);
+        let end = 192_000;
+        assert_eq!(selection_range(cursor, cursor, end), None);
+        assert_eq!(selection_range(cursor, cursor + 10, end), None);
+        assert_eq!(selection_range(cursor, 96_000, end), Some(96_000..end));
+        assert_eq!(selection_range(96_000, cursor, end), Some(96_000..end));
+    }
 
     #[test]
     fn zoom_preserves_pointer_time_and_returns_to_full_view() {
