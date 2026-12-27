@@ -76,6 +76,7 @@ pub struct Clip {
     offset: usize,
     pub len: usize,
     // Source coordinates keep split and trimmed clips on the same envelope.
+    fade_in: Option<std::ops::Range<usize>>,
     fade: Option<std::ops::Range<usize>>,
 }
 
@@ -195,6 +196,7 @@ impl Track {
                 }]),
                 start: 0,
                 offset: 0,
+                fade_in: None,
                 fade: None,
             }],
             ..Self::default()
@@ -278,6 +280,15 @@ impl Clip {
         );
     }
 
+    pub fn fade_in_len(&self) -> usize {
+        self.fade_in
+            .as_ref()
+            .map_or(0, |fade| fade.end.saturating_sub(self.offset).min(self.len))
+    }
+    pub fn set_fade_in_len(&mut self, frames: usize) {
+        let len = frames.min(self.len - self.fade_len());
+        self.fade_in = (len > 0).then(|| self.offset..self.offset + len);
+    }
     pub fn fade_len(&self) -> usize {
         self.fade.as_ref().map_or(0, |fade| {
             (self.offset + self.len).saturating_sub(fade.start.max(self.offset))
@@ -285,11 +296,17 @@ impl Clip {
     }
     pub fn set_fade_len(&mut self, frames: usize) {
         let end = self.offset + self.len;
-        self.fade = (frames > 0).then(|| end - frames.min(self.len)..end);
+        let len = frames.min(self.len - self.fade_in_len());
+        self.fade = (len > 0).then(|| end - len..end);
     }
     pub fn fade_gain(&self, frame: usize) -> f32 {
-        let Some(fade) = &self.fade else { return 1. };
         let source = self.offset + frame;
+        if let Some(fade) = &self.fade_in
+            && source < fade.end
+        {
+            return source.saturating_sub(fade.start) as f32 / (fade.len() - 1).max(1) as f32;
+        }
+        let Some(fade) = &self.fade else { return 1. };
         if source < fade.start {
             return 1.;
         }
@@ -724,15 +741,20 @@ mod tests {
         let mut project = Project::default();
         let mut track = Track::new("Take".into(), vec![[1., -1.]; 6])?;
         track.clips[0].set_fade_len(3);
+        track.clips[0].set_fade_in_len(6);
+        assert_eq!(track.clips[0].fade_in_len(), 3);
         track.split(4);
         track.move_clip(1, 8);
+        track.split(1);
         project.add(track, Format::default(), None);
         let mix = project.mix();
+        assert_eq!(mix.frame(0), [0.; 2]);
+        assert_eq!(mix.frame(1), [0.5, -0.5]);
         assert_eq!(mix.frame(2), [1., -1.]);
         assert_eq!(mix.frame(3), [1., -1.]);
         assert_eq!(mix.frame(8), [0.5, -0.5]);
         assert_eq!(mix.frame(9), [0.; 2]);
-        project.tracks[0].clips[1].set_fade_len(0);
+        project.tracks[0].clips[2].set_fade_len(0);
         assert_eq!(project.mix().frame(9), [1., -1.]);
         Ok(())
     }

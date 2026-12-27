@@ -23,14 +23,14 @@ impl Brush<'_> {
     }
     // paint_quad snaps each edge separately. Paths retain fractional coordinates
     // and let the renderer integrate coverage as the shape moves.
-    fn path(&mut self, mut path: PathBuilder, color: impl Into<Background>) {
+    pub(super) fn path(&mut self, mut path: PathBuilder, color: impl Into<Background>) {
         path.translate(self.bounds.origin);
         if let Ok(path) = path.build() {
             self.window.paint_path(path, color);
         }
     }
 
-    fn disc(&mut self, x: f32, y: f32, r: f32, color: impl Into<Background>) {
+    pub(super) fn disc(&mut self, x: f32, y: f32, r: f32, color: impl Into<Background>) {
         let mut path = PathBuilder::fill();
         let radii = point(px(r), px(r));
         path.move_to(point(px(x + r), px(y)));

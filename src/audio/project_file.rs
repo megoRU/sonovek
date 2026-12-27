@@ -7,15 +7,25 @@ use std::{
     sync::Arc,
 };
 
-// Version 1 stores each visible clip as raw stereo f32 frames before its
-// envelope and mixer controls. Source coordinates keep partial fades editable.
+// Version 2 adds a fade-in range after each fade-out range.
+// Keep writing version 1 for projects without fade-ins.
 const MAGIC: &[u8; 8] = b"SONOVEK\0";
 
 pub fn save(path: &Path, project: &Project) -> Result<()> {
     let mut tmp = tempfile::NamedTempFile::new_in(path.parent().context("Укажите папку")?)?;
     let mut w = BufWriter::with_capacity(128 * 1024, tmp.as_file_mut());
     w.write_all(MAGIC)?;
-    w.write_all(&1u32.to_le_bytes())?;
+    let version = if project
+        .tracks
+        .iter()
+        .flat_map(|t| &t.clips)
+        .any(|c| c.fade_in_len() > 0)
+    {
+        2u32
+    } else {
+        1
+    };
+    w.write_all(&version.to_le_bytes())?;
     w.write_all(&project.format.rate.to_le_bytes())?;
     w.write_all(&project.format.channels.to_le_bytes())?;
     w.write_all(&project.format.bits.to_le_bytes())?;
@@ -30,6 +40,12 @@ pub fn save(path: &Path, project: &Project) -> Result<()> {
             let fade = clip.fade.clone().unwrap_or(0..0);
             for n in [clip.start, clip.offset, clip.len, fade.start, fade.end] {
                 w.write_all(&(n as u64).to_le_bytes())?;
+            }
+            if version == 2 {
+                let fade_in = clip.fade_in.clone().unwrap_or(0..0);
+                for n in [fade_in.start, fade_in.end] {
+                    w.write_all(&(n as u64).to_le_bytes())?;
+                }
             }
             for i in 0..clip.len {
                 for sample in clip.sample(i) {
@@ -58,8 +74,9 @@ fn position(r: &mut impl Read) -> Result<usize> {
 pub fn open(path: &Path) -> Result<Project> {
     let mut r = BufReader::with_capacity(128 * 1024, File::open(path)?);
     ensure!(&bytes(&mut r)? == MAGIC, "Выберите файл проекта Sonovek");
+    let version = u32::from_le_bytes(bytes(&mut r)?);
     ensure!(
-        u32::from_le_bytes(bytes(&mut r)?) == 1,
+        matches!(version, 1 | 2),
         "Неизвестная версия проекта Sonovek"
     );
     let format = Format {
@@ -102,6 +119,11 @@ pub fn open(path: &Path) -> Result<Project> {
             let offset = position(&mut r)?;
             let len = position(&mut r)?;
             let fade = position(&mut r)?..position(&mut r)?;
+            let fade_in = if version == 2 {
+                position(&mut r)?..position(&mut r)?
+            } else {
+                0..0
+            };
             ensure!(
                 len > 0
                     && start >= track.end()
@@ -114,6 +136,13 @@ pub fn open(path: &Path) -> Result<Project> {
             ensure!(
                 fade == (0..0) || fade.start < fade.end,
                 "Повреждено затухание"
+            );
+            ensure!(
+                fade_in == (0..0)
+                    || (fade_in.start <= offset
+                        && fade_in.start < fade_in.end
+                        && (fade.end == 0 || fade_in.end <= fade.start.max(offset))),
+                "Повреждено нарастание громкости"
             );
             let mut writer = TrackWriter::new(format.rate, format.rate, 32)?;
             for _ in 0..len {
@@ -136,6 +165,7 @@ pub fn open(path: &Path) -> Result<Project> {
                 start,
                 offset,
                 len,
+                fade_in: (fade_in.end != 0).then_some(fade_in),
                 fade: (fade.end != 0).then_some(fade),
             });
         }
@@ -160,6 +190,7 @@ mod tests {
         };
         let mut track = Track::new("Голос".into(), vec![[0.25, -0.5]; 20])?;
         track.clips[0].set_fade_len(16);
+        track.clips[0].set_fade_in_len(4);
         track.split(10);
         track.clips[1].trim_start(12);
         track.move_clip(1, 23);
@@ -176,6 +207,7 @@ mod tests {
         assert_eq!(restored.format, format);
         assert_eq!(restored.tracks.len(), 3);
         assert_eq!(restored.tracks[0].name, "Голос");
+        assert_eq!(restored.tracks[0].clips[0].fade_in_len(), 4);
         assert_eq!(restored.tracks[0].gain_db, -4);
         assert!(restored.tracks[0].solo && restored.tracks[1].muted);
         assert!(restored.tracks[2].clips.is_empty());

@@ -186,6 +186,7 @@ pub struct Studio {
     dirty: bool,
     scroll: ScrollHandle,
     timeline: Rc<Cell<Bounds<Pixels>>>,
+    zoom: Option<editor::View>,
     dragging: Option<Drag>,
     effects: effects::EffectState,
 }
@@ -253,6 +254,7 @@ impl Studio {
             dirty: false,
             scroll: ScrollHandle::new(),
             timeline: Rc::default(),
+            zoom: None,
             dragging: None,
             effects: Default::default(),
         };
@@ -526,6 +528,7 @@ impl Studio {
             )),
             Cmd::Rewind => {
                 self.player = None;
+                self.zoom = None;
                 self.cursor = 0;
                 self.clip = 0;
             }

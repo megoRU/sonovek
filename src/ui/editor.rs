@@ -2,8 +2,38 @@ use super::*;
 const LABEL: f32 = 246.;
 const SNAP_DISTANCE: f64 = 6.;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct View {
+    start: usize,
+    span: usize,
+}
+
+impl View {
+    fn fraction(self, frame: usize) -> f32 {
+        ((frame as f64 - self.start as f64) / self.span as f64) as f32
+    }
+
+    fn zoom(self, full: usize, anchor: f64, steps: f64) -> Self {
+        let scaled = self.span as f64 * 1.25_f64.powf(-steps);
+        let span = if steps < 0. {
+            scaled.ceil()
+        } else {
+            scaled.floor()
+        } as usize;
+        let span = span.clamp(full.div_ceil(1024), full);
+        let start = self.start as f64 + anchor * (self.span as f64 - span as f64);
+        Self {
+            start: (start.round() as usize).min(full - span),
+            span,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Drag {
+    Track {
+        moved: bool,
+    },
     Range {
         anchor: usize,
     },
@@ -11,6 +41,7 @@ pub(super) enum Drag {
         resume: bool,
     },
     Fade {
+        incoming: bool,
         down: f32,
         initial: usize,
         moved: bool,
@@ -19,7 +50,7 @@ pub(super) enum Drag {
     Clip {
         down: f32,
         start: usize,
-        span: usize,
+        view: View,
         moved: bool,
         resume: bool,
     },
@@ -28,7 +59,7 @@ pub(super) enum Drag {
 fn waveform(
     track: Track,
     color: Rgba,
-    span: usize,
+    view: View,
     cursor: usize,
     selected: AnimationPhase,
     active_clip: usize,
@@ -40,18 +71,22 @@ fn waveform(
             let mut b = art::Brush { window, bounds };
             let w = bounds.size.width.as_f32();
             let h = bounds.size.height.as_f32();
-            let x = |frame: usize| w * frame as f32 / span as f32;
+            let x = |frame: usize| w * view.fraction(frame);
+            let distance = |frames: usize| w * frames as f32 / view.span as f32;
             for i in 0..24 {
                 let shade = if i % 4 == 0 { 0xffffff16 } else { 0xffffff08 };
                 b.rect(i as f32 * w / 24., 0., 1., h, 0., rgba(shade));
             }
             let gain = 10f32.powf(track.gain_db as f32 / 20.);
             for (index, clip) in track.clips.iter().enumerate() {
+                if clip.end() <= view.start {
+                    continue;
+                }
                 let left = x(clip.start);
                 if left >= w {
                     break;
                 }
-                let width = (x(clip.len) - 1.).max(1.);
+                let width = (distance(clip.len) - 1.).max(1.);
                 let active = if index == active_clip { selected.0 } else { 0. };
                 b.rect(
                     left,
@@ -62,11 +97,11 @@ fn waveform(
                     color.opacity(0.12 + active * 0.12),
                 );
                 b.rect(left, 9., width.min(2.8), h - 18., 1.4, color);
-                let fade_width = x(clip.fade_len()).min(width);
-                b.rect(left + width - fade_width, 10., fade_width, 2., 1., color);
                 b.rect(left, h / 2., width, 1., 0., color.opacity(0.44));
                 let bars = (width / 2.5).max(1.) as usize;
-                for i in 0..bars {
+                let first_bar = (-left * bars as f32 / width).floor() as usize;
+                let end_bar = ((w - left) * bars as f32 / width).ceil() as usize;
+                for i in first_bar..end_bar.min(bars) {
                     let first = i * clip.len / bars;
                     let last = (i + 1) * clip.len / bars;
                     let level =
@@ -80,6 +115,29 @@ fn waveform(
                         0.8,
                         if level > 1. { rgb(ROSE) } else { color },
                     );
+                }
+                for (offset, fade) in [
+                    (0, clip.fade_in_len()),
+                    (clip.len - clip.fade_len(), clip.fade_len()),
+                ] {
+                    if fade == 0 {
+                        continue;
+                    }
+                    let start = left + distance(offset).min(width);
+                    let right = left + distance(offset + fade).min(width);
+                    let from = clip.fade_gain(offset);
+                    let to = clip.fade_gain(offset + fade - 1);
+                    // Power follows gain squared. Use the actual endpoints for split clips.
+                    let y = |power: f32| px(17. + (1. - power) * (h - 30.));
+                    for (stroke, ink) in [(4., rgb(BG).opacity(0.75)), (2., color)] {
+                        let mut line = PathBuilder::stroke(px(stroke));
+                        line.move_to(point(px(start), y(from * from)));
+                        line.curve_to(
+                            point(px(right), y(to * to)),
+                            point(px((start + right) / 2.), y(from * to)),
+                        );
+                        b.path(line, ink);
+                    }
                 }
             }
             if let Some(range) = &selection {
@@ -97,7 +155,9 @@ fn waveform(
                     b.rect(edge, 0., 1.5, h, 0., rgb(MINT));
                 }
             }
-            b.rect(x(cursor).min(w - 2.), 0., 1.5, h, 0., rgb(TEXT));
+            if (view.start..=view.start + view.span).contains(&cursor) {
+                b.rect(x(cursor).min(w - 2.), 0., 1.5, h, 0., rgb(TEXT));
+            }
         },
     )
     .size_full()
@@ -108,17 +168,71 @@ fn frame_at(x: f32, width: f32, span: usize) -> usize {
 }
 
 impl Studio {
-    fn span(&self) -> usize {
-        match self.dragging {
-            Some(Drag::Clip { span, .. }) => span,
-            _ => (self.project.len() * 11 / 10).max(1),
+    fn full_span(&self) -> usize {
+        (self.project.len() * 11 / 10).max(1)
+    }
+
+    fn view_range(&self) -> View {
+        if let Some(Drag::Clip { view, .. }) = self.dragging {
+            return view;
         }
+        let full = self.full_span();
+        if let Some(view) = self.zoom
+            && view.span < full
+        {
+            return View {
+                start: view.start.min(full - view.span),
+                ..view
+            };
+        }
+        View {
+            start: 0,
+            span: full,
+        }
+    }
+
+    fn scroll_timeline(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let bounds = self.timeline.get();
+        if e.position.x < bounds.left()
+            || e.position.x > bounds.right()
+            || self.dialog.is_some()
+            || self.dragging.is_some()
+        {
+            return;
+        }
+        let delta = e.delta.pixel_delta(px(16.));
+        let full = self.full_span();
+        let mut view = self.view_range();
+        if e.modifiers.control || e.modifiers.platform {
+            let anchor =
+                (e.position.x - bounds.left()).as_f32() / bounds.size.width.as_f32().max(1.);
+            view = view.zoom(
+                full,
+                anchor as f64,
+                (delta.y.as_f32() as f64 / 48.).clamp(-4., 4.),
+            );
+        } else if view.span < full && (e.modifiers.shift || delta.x != px(0.)) {
+            let dx = if delta.x != px(0.) { delta.x } else { delta.y };
+            let shift =
+                -dx.as_f32() as f64 * view.span as f64 / bounds.size.width.as_f32().max(1.) as f64;
+            view.start = view
+                .start
+                .saturating_add_signed(shift.round() as isize)
+                .min(full - view.span);
+        } else {
+            return;
+        }
+        self.zoom = (view.span < full).then_some(view);
+        cx.stop_propagation();
+        cx.notify();
     }
 
     fn seek(&mut self, position: Pixels) {
         let bounds = self.timeline.get();
         let x = (position - bounds.origin.x).as_f32();
-        self.cursor = frame_at(x, bounds.size.width.as_f32(), self.span()).min(self.project.len());
+        let view = self.view_range();
+        self.cursor = (view.start + frame_at(x, bounds.size.width.as_f32(), view.span))
+            .min(self.project.len());
         if let Some(i) = self.project.tracks[self.selected].clip_at(self.cursor) {
             self.clip = i;
         }
@@ -131,13 +245,13 @@ impl Studio {
         let position = event.position.x;
         let bounds = self.timeline.get();
         let width = bounds.size.width.as_f32();
-        let span = self.span();
+        let view = self.view_range();
         let x = (position - bounds.origin.x).as_f32();
         let resume = self.player.take().is_some();
         if let Some(i) = lane {
             self.select_track(i);
         }
-        let hit = frame_at(x, width, span);
+        let hit = view.start + frame_at(x, width, view.span);
         self.note = None;
         if let Some(i) = lane
             && event.click_count == 2
@@ -162,7 +276,7 @@ impl Studio {
                 Drag::Clip {
                     down: position.as_f32(),
                     start: self.project.tracks[self.selected].clips[i].start,
-                    span,
+                    view,
                     moved: false,
                     resume,
                 }
@@ -181,31 +295,49 @@ impl Studio {
             return;
         }
         match drag {
+            Drag::Track { .. } => self.drag_track(e.position),
             Drag::Range { anchor } => self.extend_selection(anchor, e.position.x),
             Drag::Seek { .. } => self.seek(e.position.x),
             Drag::Fade {
+                incoming,
                 down,
                 initial,
                 moved,
                 resume,
             } => {
                 let width = self.timeline.get().size.width.as_f32().max(1.);
-                let delta = (down - e.position.x.as_f32()) * self.span() as f32 / width;
+                let delta = (down - e.position.x.as_f32()) * self.view_range().span as f32 / width;
+                let delta = if incoming { -delta } else { delta };
                 let clip = &self.project.tracks[self.selected].clips[self.clip];
+                let (current, opposite) = if incoming {
+                    (clip.fade_in_len(), clip.fade_len())
+                } else {
+                    (clip.fade_len(), clip.fade_in_len())
+                };
                 let length = initial
                     .saturating_add_signed(delta.round() as isize)
-                    .min(clip.len);
-                if length != clip.fade_len() {
+                    .min(clip.len - opposite);
+                if length != current {
                     if !moved {
-                        self.checkpoint("Затухание клипа");
+                        self.checkpoint(if incoming {
+                            "Нарастание громкости"
+                        } else {
+                            "Затухание клипа"
+                        });
                         self.dragging = Some(Drag::Fade {
+                            incoming,
                             down,
                             initial,
                             moved: true,
                             resume,
                         });
                     }
-                    self.project.tracks[self.selected].clips[self.clip].set_fade_len(length);
+                    let clip = &mut self.project.tracks[self.selected].clips[self.clip];
+                    if incoming {
+                        clip.set_fade_in_len(length);
+                    } else {
+                        clip.set_fade_len(length);
+                    }
                 }
             }
             Drag::Clip { .. } => self.drag_clip(e.position),
@@ -213,11 +345,41 @@ impl Studio {
         cx.notify();
     }
 
+    fn lane_at(&self, position: Point<Pixels>) -> Option<usize> {
+        if !self.scroll.bounds().contains(&position) {
+            return None;
+        }
+        let y = position.y - self.scroll.offset().y;
+        (self.scroll.top_item()..=self.scroll.bottom_item()).find(|&i| {
+            i < self.project.tracks.len()
+                && self
+                    .scroll
+                    .bounds_for_item(i)
+                    .is_some_and(|b| y >= b.top() && y < b.bottom())
+        })
+    }
+
+    fn drag_track(&mut self, position: Point<Pixels>) {
+        let Some(destination) = self.lane_at(position) else {
+            return;
+        };
+        if destination == self.selected {
+            return;
+        }
+        if matches!(self.dragging, Some(Drag::Track { moved: false })) {
+            self.remember_edit("Перемещение дорожки");
+            self.dragging = Some(Drag::Track { moved: true });
+        }
+        let track = self.project.tracks.remove(self.selected);
+        self.project.tracks.insert(destination, track);
+        self.selected = destination;
+    }
+
     fn drag_clip(&mut self, position: Point<Pixels>) {
         let Some(Drag::Clip {
             down,
             start,
-            span,
+            view,
             moved,
             ..
         }) = self.dragging
@@ -225,28 +387,19 @@ impl Studio {
             return;
         };
         let timeline = self.timeline.get();
-        let mut destination = self.selected;
-        if self.scroll.bounds().contains(&position)
-            && position.x >= timeline.left()
-            && position.x <= timeline.right()
-        {
-            let y = position.y - self.scroll.offset().y;
-            if let Some(lane) = (self.scroll.top_item()..=self.scroll.bottom_item()).find(|&i| {
-                self.scroll
-                    .bounds_for_item(i)
-                    .is_some_and(|b| y >= b.top() && y < b.bottom())
-            }) {
-                destination = lane;
-            }
-        }
+        let destination = if position.x >= timeline.left() && position.x <= timeline.right() {
+            self.lane_at(position).unwrap_or(self.selected)
+        } else {
+            self.selected
+        };
         let delta = position.x.as_f32() - down;
         if !moved && destination == self.selected && delta.abs() < 3. {
             return;
         }
-        let scale = span as f64 / f64::from(timeline.size.width.as_f32().max(1.));
+        let scale = view.span as f64 / f64::from(timeline.size.width.as_f32().max(1.));
         let desired = start
             .saturating_add_signed((f64::from(delta) * scale).round() as isize)
-            .min(span - 1);
+            .min(view.start + view.span - 1);
         let Some((target, slot)) = self.project.drag_placement(
             self.selected,
             self.clip,
@@ -266,7 +419,7 @@ impl Studio {
             self.dragging = Some(Drag::Clip {
                 down,
                 start,
-                span,
+                view,
                 moved: true,
                 resume: false,
             });
@@ -288,7 +441,7 @@ impl Studio {
             return;
         };
         let resume = match drag {
-            Drag::Range { .. } => false,
+            Drag::Track { .. } | Drag::Range { .. } => false,
             Drag::Seek { resume } | Drag::Clip { resume, .. } | Drag::Fade { resume, .. } => resume,
         };
         if resume && self.cursor < self.project.len() {
@@ -298,6 +451,9 @@ impl Studio {
     }
 
     fn release(&mut self, e: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.dragging, Some(Drag::Track { .. })) {
+            self.drag_track(e.position);
+        }
         if matches!(self.dragging, Some(Drag::Clip { .. })) {
             self.drag_clip(e.position);
         }
@@ -319,11 +475,13 @@ impl Studio {
         self.effects.selection = (!range.is_empty()).then_some(range);
     }
     fn ruler(&self, cx: &Context<Self>) -> Div {
-        let span = self.span();
-        let length = span as f64 / self.project.format.rate as f64;
+        let view = self.view_range();
+        let length = view.span as f64 / self.project.format.rate as f64;
+        let origin = view.start as f64 / self.project.format.rate as f64;
         let timeline = self.timeline.clone();
-        let cursor = self.cursor as f32 / span as f32;
+        let cursor = view.fraction(self.cursor);
         row()
+            .on_scroll(cx.listener(Self::scroll_timeline))
             .h(px(38.))
             .flex_none()
             .bg(rgb(0x17181f))
@@ -376,16 +534,19 @@ impl Studio {
                                         rgb(0x545763),
                                     );
                                 }
-                                b.rect(cursor * w - 4., 29., 9., 8., 2., rgb(TEXT));
+                                if (0.0..=1.0).contains(&cursor) {
+                                    b.rect(cursor * w - 4., 29., 9., 8., 2., rgb(TEXT));
+                                }
                             },
                         )
                         .absolute()
                         .size_full(),
                     )
                     .children((0..6).map(|i| {
-                        let mut time = clock(length * i as f64 / 6.);
-                        // Keep hundredths for short takes and whole seconds otherwise.
-                        time.truncate(time.len() - if length < 60. { 1 } else { 4 });
+                        let mut time = clock(origin + length * i as f64 / 6.);
+                        if length >= 1. {
+                            time.truncate(time.len() - if length < 60. { 1 } else { 4 });
+                        }
                         label(time, 11., DIM).font_family(MONO_FONT).flex_1().pl_1()
                     }))
                     .on_mouse_down(
@@ -411,7 +572,7 @@ impl Studio {
             None
         };
         let cursor = self.cursor;
-        let span = self.span();
+        let view = self.view_range();
         let controls = col()
             .justify_center()
             .gap_3()
@@ -434,7 +595,12 @@ impl Studio {
                     )
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |s, _, w, cx| s.act(Cmd::Select(i), w, cx)),
+                        cx.listener(move |s, _, w, cx| {
+                            if s.busy.is_none() && s.dialog.is_none() {
+                                s.act(Cmd::Select(i), w, cx);
+                                s.dragging = Some(Drag::Track { moved: false });
+                            }
+                        }),
                     ),
                 true,
                 false,
@@ -517,6 +683,7 @@ impl Studio {
                     ),
             );
         let lane = row()
+            .on_scroll(cx.listener(Self::scroll_timeline))
             .w_full()
             .h(px(110.))
             .flex_none()
@@ -556,7 +723,7 @@ impl Studio {
                             el.child(waveform(
                                 track,
                                 wave,
-                                span,
+                                view,
                                 cursor,
                                 active,
                                 active_clip,
@@ -568,6 +735,7 @@ impl Studio {
         );
         let content = row()
             .relative()
+            .overflow_hidden()
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |s, e: &MouseDownEvent, w, cx| {
@@ -575,11 +743,13 @@ impl Studio {
                         return;
                     }
                     let bounds = s.timeline.get();
-                    let hit = frame_at(
-                        (e.position.x - bounds.origin.x).as_f32(),
-                        bounds.size.width.as_f32(),
-                        s.span(),
-                    );
+                    let view = s.view_range();
+                    let hit = view.start
+                        + frame_at(
+                            (e.position.x - bounds.origin.x).as_f32(),
+                            bounds.size.width.as_f32(),
+                            view.span,
+                        );
                     if let Some(range) = &s.effects.selection
                         && (range.start..=range.end).contains(&hit)
                         && s.project.tracks[i]
@@ -601,51 +771,74 @@ impl Studio {
             .h_full()
             .child(wave)
             .children(t.clips.iter().enumerate().map(|(index, clip)| {
-                let handle = div()
-                    .id(("fade-out", index))
-                    .w(px(20.))
-                    .max_w_full()
-                    .flex_none()
-                    .h(px(18.))
-                    .overflow_hidden()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(4.))
-                    .bg(rgb(PANEL))
-                    .cursor_col_resize()
-                    .child(icon("arrow-left", 14., TEXT))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |s, e: &MouseDownEvent, _, cx| {
-                            if s.busy.is_some() || s.dialog.is_some() {
-                                return;
-                            }
-                            if e.click_count == 2 || e.modifiers.shift || s.effects.select_mode {
-                                s.begin_drag(e, Some(i), cx);
+                let handle = |incoming: bool| {
+                    div()
+                        .id((if incoming { "fade-in" } else { "fade-out" }, index))
+                        .w(px(20.))
+                        .max_w(relative(0.5))
+                        .flex_none()
+                        .h(px(18.))
+                        .overflow_hidden()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .bg(rgb(PANEL))
+                        .cursor_col_resize()
+                        .child(icon(
+                            if incoming {
+                                "arrow-right"
+                            } else {
+                                "arrow-left"
+                            },
+                            14.,
+                            TEXT,
+                        ))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                                if s.busy.is_some() || s.dialog.is_some() {
+                                    return;
+                                }
+                                if e.click_count == 2 || e.modifiers.shift || s.effects.select_mode
+                                {
+                                    s.begin_drag(e, Some(i), cx);
+                                    cx.stop_propagation();
+                                    return;
+                                }
+                                s.select_track(i);
+                                s.effects.selection = None;
+                                s.clip = index;
+                                let clip = &s.project.tracks[i].clips[index];
+                                s.dragging = Some(Drag::Fade {
+                                    incoming,
+                                    down: e.position.x.as_f32(),
+                                    initial: if incoming {
+                                        clip.fade_in_len()
+                                    } else {
+                                        clip.fade_len()
+                                    },
+                                    moved: false,
+                                    resume: s.player.take().is_some(),
+                                });
                                 cx.stop_propagation();
-                                return;
-                            }
-                            s.select_track(i);
-                            s.effects.selection = None;
-                            s.clip = index;
-                            s.dragging = Some(Drag::Fade {
-                                down: e.position.x.as_f32(),
-                                initial: s.project.tracks[i].clips[index].fade_len(),
-                                moved: false,
-                                resume: s.player.take().is_some(),
-                            });
-                            cx.stop_propagation();
-                            cx.notify();
-                        }),
-                    );
+                                cx.notify();
+                            }),
+                        )
+                };
                 row()
                     .absolute()
                     .top(px(9.))
-                    .left(relative(clip.start as f32 / span as f32))
-                    .w(relative(clip.len as f32 / span as f32))
-                    .justify_end()
-                    .child(handle)
+                    .left(relative(view.fraction(clip.start)))
+                    .w(relative(clip.len as f32 / view.span as f32))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .w(relative(clip.fade_in_len() as f32 / clip.len.max(1) as f32)),
+                    )
+                    .child(handle(true))
+                    .child(div().flex_1().min_w_0())
+                    .child(handle(false))
                     .child(
                         div()
                             .min_w_0()
@@ -902,7 +1095,8 @@ impl Studio {
         } else if self.effects.select_mode {
             "Протяните по волне для выделения   ·   Двойной щелчок — выделить до разрывов".into()
         } else {
-            "Перетащите клип вдоль или между дорожками   ·   Shift — выделение   ·   Двойной щелчок — до разрывов".into()
+            "Ctrl + колесо — масштаб   ·   Shift + колесо — прокрутка   ·   Тяните за название для переноса дорожки"
+                .into()
         };
         col()
             .size_full()
@@ -943,7 +1137,28 @@ impl Studio {
 
 #[cfg(test)]
 mod tests {
-    use super::frame_at;
+    use super::{View, frame_at};
+
+    #[test]
+    fn zoom_preserves_pointer_time_and_returns_to_full_view() {
+        let full = View {
+            start: 0,
+            span: 1000,
+        };
+        let closer = full.zoom(1000, 0.75, 1.);
+        assert_eq!(
+            closer,
+            View {
+                start: 150,
+                span: 800
+            }
+        );
+        assert_eq!(closer.fraction(750), 0.75);
+        assert_eq!(closer.zoom(1000, 0.75, -1.), full);
+        assert_eq!(full.zoom(1000, 0., -1.), full);
+        let tiny = View { start: 5, span: 1 };
+        assert_eq!(tiny.zoom(10, 0.5, -1.).span, 2);
+    }
 
     #[test]
     fn seeking_clamps_to_the_ruler_and_rounds_to_frames() {

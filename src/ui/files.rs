@@ -269,6 +269,7 @@ impl Studio {
 
     pub(super) fn replace_project(&mut self, project: Project, path: Option<PathBuf>) {
         self.project = project;
+        self.zoom = None;
         self.project_path = path;
         self.effects = Default::default();
         self.player = None;

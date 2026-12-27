@@ -1,3 +1,4 @@
+mod equalizer;
 use super::*;
 use crate::audio::{Compressor, Equalizer, Limiter, NoiseProfile, NoiseSettings};
 use std::{
@@ -31,6 +32,32 @@ impl Effect {
     }
 }
 
+#[derive(Clone, Copy)]
+enum NoiseControl {
+    Depth,
+    Sensitivity,
+    Smoothing,
+}
+
+impl NoiseControl {
+    fn steps(self) -> u8 {
+        match self {
+            Self::Depth | Self::Sensitivity => 48,
+            Self::Smoothing => 12,
+        }
+    }
+
+    fn value(self, s: NoiseSettings) -> u8 {
+        match self {
+            Self::Depth => s.depth_db,
+            Self::Sensitivity => (s.sensitivity * 2.).round() as u8,
+            Self::Smoothing => s.smoothing,
+        }
+    }
+}
+
+const KNOB_RADIUS: f32 = 7.;
+
 #[derive(Default)]
 pub(super) struct EffectState {
     pub selection: Option<Range<usize>>,
@@ -39,9 +66,11 @@ pub(super) struct EffectState {
     pub preview: Option<Preview>,
     profile: Option<NoiseProfile>,
     noise: NoiseSettings,
+    noise_drag: Option<(NoiseControl, Bounds<Pixels>)>,
     equalizer: Equalizer,
-    // Keep the original band active when the pointer crosses into another band.
-    eq_drag: Option<(usize, Bounds<Pixels>)>,
+    eq_drag: Option<equalizer::Drag>,
+    eq_wide: bool,
+    eq_width: bool,
     compressor: Compressor,
     limiter: Limiter,
     rendered: Option<Track>,
@@ -168,7 +197,7 @@ impl Studio {
     }
 
     fn close_effect(&mut self) {
-        self.effects.eq_drag = None;
+        self.end_effect_drag();
         if let Some(cancel) = self.effects.cancel.take() {
             cancel.store(true, Relaxed);
         }
@@ -302,6 +331,80 @@ impl Studio {
         }
     }
 
+    fn end_effect_drag(&mut self) {
+        self.effects.eq_drag = None;
+        self.effects.noise_drag = None;
+    }
+
+    fn move_noise_slider(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        let Some((control, bounds)) = self.effects.noise_drag else {
+            return;
+        };
+        let Some(Dialog::Effect(Effect::Noise(mut s))) = self.dialog else {
+            return;
+        };
+        let width = (bounds.size.width.as_f32() - 2. * KNOB_RADIUS).max(1.);
+        let fraction = (((x - bounds.origin.x).as_f32() - KNOB_RADIUS) / width).clamp(0., 1.);
+        let value = (fraction * f32::from(control.steps())).round() as u8;
+        if value == control.value(s) {
+            return;
+        }
+        match control {
+            NoiseControl::Depth => s.depth_db = value,
+            NoiseControl::Sensitivity => s.sensitivity = f32::from(value) / 2.,
+            NoiseControl::Smoothing => s.smoothing = value,
+        }
+        let effect = Effect::Noise(s);
+        self.handle_effect(effect, Cmd::SetEffect(effect), cx);
+    }
+
+    fn noise_slider(&self, control: NoiseControl, s: NoiseSettings, cx: &Context<Self>) -> Div {
+        let (name, value) = match control {
+            NoiseControl::Depth => ("Сила подавления", format!("{} дБ", s.depth_db)),
+            NoiseControl::Sensitivity => ("Чувствительность", format!("{:.1}", s.sensitivity)),
+            NoiseControl::Smoothing => ("Сглаживание по частоте, полос", s.smoothing.to_string()),
+        };
+        let fraction = f32::from(control.value(s)) / f32::from(control.steps());
+        let bounds = Rc::new(Cell::new(Bounds::default()));
+        let layout = bounds.clone();
+        let ready = self.busy.is_none();
+        let rail = div()
+            .w_full()
+            .h(px(26.))
+            .when(ready, |el| {
+                el.cursor_pointer().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |studio, e: &MouseDownEvent, _, cx| {
+                        studio.effects.noise_drag = Some((control, bounds.get()));
+                        studio.move_noise_slider(e.position.x, cx);
+                    }),
+                )
+            })
+            .child(
+                canvas(
+                    move |b, _, _| layout.set(b),
+                    move |bounds, _, window, _| {
+                        let mut brush = art::Brush { window, bounds };
+                        let width = bounds.size.width.as_f32() - 2. * KNOB_RADIUS;
+                        let y = bounds.size.height.as_f32() / 2.;
+                        let accent = rgb(if ready { MINT } else { DIM });
+                        brush.rect(KNOB_RADIUS, y - 2., width, 4., 2., rgb(LINE));
+                        brush.rect(KNOB_RADIUS, y - 2., width * fraction, 4., 2., accent);
+                        brush.disc(KNOB_RADIUS + width * fraction, y, KNOB_RADIUS, accent);
+                    },
+                )
+                .size_full(),
+            );
+        col()
+            .child(
+                row()
+                    .child(label(name, 14., TEXT))
+                    .child(gap())
+                    .child(bold(value, 15., TEXT)),
+            )
+            .child(rail)
+    }
+
     fn parameter(
         &self,
         cx: &Context<Self>,
@@ -332,145 +435,14 @@ impl Studio {
             .child(step("plus", current + 1))
     }
 
-    fn move_eq_slider(&mut self, y: Pixels, cx: &mut Context<Self>) {
-        let Some((band, bounds)) = self.effects.eq_drag else {
-            return;
-        };
-        let Some(Dialog::Effect(Effect::Equalizer(mut eq))) = self.dialog else {
-            return;
-        };
-        let height = (bounds.size.height.as_f32() - 12.).max(1.);
-        let position = (((y - bounds.origin.y).as_f32() - 6.) / height).clamp(0., 1.);
-        let gain = ((1. - 2. * position) * f32::from(Equalizer::LIMIT_DB)).round() as i8;
-        if eq.gains_db[band] != gain {
-            eq.gains_db[band] = gain;
-            let effect = Effect::Equalizer(eq);
-            self.handle_effect(effect, Cmd::SetEffect(effect), cx);
-        }
-    }
-
-    fn equalizer_controls(&self, eq: Equalizer, cx: &Context<Self>) -> Div {
-        let mut controls = row().gap_2();
-        for (band, hz) in Equalizer::FREQUENCIES.into_iter().enumerate() {
-            let gain = eq.gains_db[band];
-            let available = hz * 2 < self.project.format.rate;
-            let bounds = Rc::new(Cell::new(Bounds::default()));
-            let layout = bounds.clone();
-            let rail = div()
-                .id(("eq-band", band))
-                .w_full()
-                .h(px(144.))
-                .when(available && self.busy.is_none(), |el| {
-                    el.cursor_row_resize().on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |s, e: &MouseDownEvent, _, cx| {
-                            s.effects.eq_drag = Some((band, bounds.get()));
-                            s.move_eq_slider(e.position.y, cx);
-                        }),
-                    )
-                })
-                .child(
-                    canvas(
-                        move |b, _, _| layout.set(b),
-                        move |bounds, _, window, _| {
-                            let mut brush = art::Brush { window, bounds };
-                            let x = bounds.size.width.as_f32() / 2.;
-                            let height = bounds.size.height.as_f32() - 12.;
-                            let center = 6. + height / 2.;
-                            let y = center
-                                - height * 0.5 * f32::from(gain) / f32::from(Equalizer::LIMIT_DB);
-                            brush.rect(x - 2., 6., 4., height, 2., rgb(LINE));
-                            brush.rect(x - 12., center - 0.5, 24., 1., 0., rgb(DIM));
-                            brush.rect(
-                                x - 2.,
-                                y.min(center),
-                                4.,
-                                (y - center).abs(),
-                                2.,
-                                rgb(MINT),
-                            );
-                            brush.rect(
-                                x - 10.,
-                                y - 5.,
-                                20.,
-                                10.,
-                                5.,
-                                rgb(if available { MINT } else { DIM }),
-                            );
-                        },
-                    )
-                    .size_full(),
-                );
-            let frequency = if hz < 1000 {
-                format!("{hz} Гц")
-            } else {
-                format!("{} кГц", hz / 1000)
-            };
-            controls = controls.child(
-                col()
-                    .flex_1()
-                    .items_center()
-                    .gap_2()
-                    .child(label(frequency, 14., DIM))
-                    .child(rail)
-                    .child(bold(
-                        if available {
-                            format!("{gain:+} дБ")
-                        } else {
-                            "—".into()
-                        },
-                        14.,
-                        TEXT,
-                    )),
-            );
-        }
-        controls
-    }
-
     fn effect_controls(&self, effect: Effect, cx: &Context<Self>) -> Div {
         let controls = col().gap_3();
         match effect {
             Effect::Equalizer(eq) => self.equalizer_controls(eq, cx),
             Effect::Noise(s) => controls
-                .child(self.parameter(
-                    cx,
-                    "Сила подавления",
-                    format!("{} дБ", s.depth_db),
-                    s.depth_db.into(),
-                    0..=48,
-                    |v| {
-                        Effect::Noise(NoiseSettings {
-                            depth_db: v as u8,
-                            ..s
-                        })
-                    },
-                ))
-                .child(self.parameter(
-                    cx,
-                    "Чувствительность",
-                    format!("{:.1}", s.sensitivity),
-                    (s.sensitivity * 2.) as i32,
-                    0..=48,
-                    |v| {
-                        Effect::Noise(NoiseSettings {
-                            sensitivity: v as f32 / 2.,
-                            ..s
-                        })
-                    },
-                ))
-                .child(self.parameter(
-                    cx,
-                    "Сглаживание по частоте, полос",
-                    s.smoothing.to_string(),
-                    s.smoothing.into(),
-                    0..=12,
-                    |v| {
-                        Effect::Noise(NoiseSettings {
-                            smoothing: v as u8,
-                            ..s
-                        })
-                    },
-                )),
+                .child(self.noise_slider(NoiseControl::Depth, s, cx))
+                .child(self.noise_slider(NoiseControl::Sensitivity, s, cx))
+                .child(self.noise_slider(NoiseControl::Smoothing, s, cx)),
             Effect::Compressor(s) => controls
                 .child(self.parameter(
                     cx,
@@ -581,17 +553,18 @@ impl Studio {
     pub(super) fn effect_dialog(&self, effect: Effect, cx: &Context<Self>) -> Div {
         let ready = self.busy.is_none();
         let enabled = match effect {
-            Effect::Equalizer(eq) => Equalizer::FREQUENCIES
-                .into_iter()
-                .zip(eq.gains_db)
-                .any(|(hz, db)| hz * 2 < self.project.format.rate && db != 0),
+            Effect::Equalizer(eq) => eq.active(self.project.format.rate),
             Effect::Noise(s) => s.depth_db > 0 && s.sensitivity > 0.,
             Effect::Compressor(s) => s.ratio > 1. || s.makeup_db != 0,
             Effect::Limiter(_) => true,
         };
         let rate = self.project.format.rate as f64;
         let mut panel = col()
-            .w(px(512.))
+            .w(px(if matches!(effect, Effect::Equalizer(_)) {
+                866.
+            } else {
+                512.
+            }))
             .p_6()
             .gap_4()
             .rounded(px(18.))
@@ -671,23 +644,27 @@ impl Studio {
             .occlude()
             .justify_center()
             .bg(rgba(0x05060bb8))
-            .when(matches!(effect, Effect::Equalizer(_)), |el| {
-                el.on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
-                    if e.pressed_button == Some(MouseButton::Left) {
-                        s.move_eq_slider(e.position.y, cx);
-                    } else {
-                        s.effects.eq_drag = None;
-                    }
-                }))
-                .on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(|s, _, _, _| s.effects.eq_drag = None),
-                )
-                .on_mouse_up_out(
-                    MouseButton::Left,
-                    cx.listener(|s, _, _, _| s.effects.eq_drag = None),
-                )
-            })
+            .when(
+                matches!(effect, Effect::Equalizer(_) | Effect::Noise(_)),
+                |el| {
+                    el.on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
+                        if e.pressed_button == Some(MouseButton::Left) {
+                            s.move_eq_slider(e.position, cx);
+                            s.move_noise_slider(e.position.x, cx);
+                        } else {
+                            s.end_effect_drag();
+                        }
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|s, _, _, _| s.end_effect_drag()),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|s, _, _, _| s.end_effect_drag()),
+                    )
+                },
+            )
             .child(panel)
     }
 }
