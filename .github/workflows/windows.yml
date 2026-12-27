@@ -108,4 +108,20 @@ jobs:
           if (Test-Path 'dist/test.pub') { throw 'Test signature cannot be published' }
           $files = (Get-ChildItem dist -File).FullName
           if ($files.Count -ne 6) { throw 'Incomplete release' }
+          # Publish byte-identical aliases for README links; keep signed updater assets unchanged.
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          $aliases = @{
+            "Sonovek-$version-x64-Setup.exe" = 'Sonovek-x64-Setup.exe'
+            "Sonovek-$version-macos-arm64.dmg" = 'Sonovek-macos-arm64.dmg'
+          }
+          foreach ($name in $aliases.Keys) {
+            $source = Join-Path 'dist' $name
+            $target = Join-Path 'dist' $aliases[$name]
+            Copy-Item -LiteralPath $source -Destination $target -ErrorAction Stop
+            if ((Get-FileHash -LiteralPath $source).Hash -cne (Get-FileHash -LiteralPath $target).Hash) {
+              throw "Installer alias differs from $name"
+            }
+          }
+          $files = (Get-ChildItem dist -File).FullName
+          if ($files.Count -ne 8) { throw 'Incomplete release aliases' }
           gh release create $env:GITHUB_REF_NAME @files --repo $env:GITHUB_REPOSITORY --verify-tag --title "Sonovek $env:GITHUB_REF_NAME" --generate-notes
