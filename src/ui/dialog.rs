@@ -68,6 +68,8 @@ impl Studio {
                 if let Some(session) = &mut self.session {
                     session.cancel();
                     self.busy = Some("Отмена записи…");
+                } else {
+                    self.leave_recorder(false);
                 }
             }
             (Some(Dialog::Reset), Cmd::Confirm) => {
@@ -109,14 +111,14 @@ impl Studio {
                 Some("Начать заново"),
             ),
             Dialog::Recording => (
-                "Идёт запись",
+                "Окно записи открыто",
                 "Завершите запись, чтобы добавить её в проект, или отмените текущую запись.",
                 None,
             ),
             Dialog::CancelRecording => (
                 "Отменить запись?",
-                "Текущий дубль будет удалён.",
-                Some("Удалить дубль"),
+                "Все дубли и правки в окне записи будут отменены. Исходный проект сохранится без изменений.",
+                Some("Отменить запись"),
             ),
             Dialog::Busy => (
                 "Операция ещё не завершена",

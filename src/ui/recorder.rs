@@ -1,0 +1,275 @@
+use super::*;
+
+// A recording has its own one-track project and history. Audio buffers are
+// shared with the editor until the user commits or discards the whole session.
+pub(super) struct Recorder {
+    original: HistoryEntry,
+    target: Option<usize>,
+    undo: VecDeque<HistoryEntry>,
+    redo: Vec<HistoryEntry>,
+    dirty: bool,
+    pub history_truncated: bool,
+    selection: Option<std::ops::Range<usize>>,
+    zoom: Option<editor::View>,
+    finish: bool,
+    // A pointer gesture can move the edit cursor before the audio worker
+    // finishes. Keep the original destination and undo position until then.
+    pub pending_take: Option<(usize, usize)>,
+    pub live: LiveWave,
+}
+
+#[derive(Default, Clone)]
+pub(super) struct LiveWave {
+    pub frames: usize,
+    pub peaks: Vec<f32>,
+    pub level: f32,
+    ticks: usize,
+    scale: u32,
+}
+
+impl LiveWave {
+    // Limit redraw and storage costs even for multi-hour takes. Finalized
+    // audio uses the editor's full-resolution peak cache.
+    fn push(&mut self, frames: usize, level: f32) {
+        self.frames = frames;
+        self.level = level;
+        let mut i = self.ticks >> self.scale;
+        if i == 4096 {
+            for j in 0..2048 {
+                self.peaks[j] = self.peaks[j * 2].max(self.peaks[j * 2 + 1]);
+            }
+            self.peaks.truncate(2048);
+            self.scale += 1;
+            i /= 2;
+        }
+        if i == self.peaks.len() {
+            self.peaks.push(level);
+        } else {
+            self.peaks[i] = self.peaks[i].max(level);
+        }
+        self.ticks += 1;
+    }
+}
+
+impl Studio {
+    pub(super) fn open_recorder(&mut self, existing: bool) {
+        let target = if existing {
+            Some(self.selected)
+        } else {
+            self.empty_target(self.return_to)
+        };
+        let mut track = target
+            .map(|i| self.project.tracks[i].clone())
+            .unwrap_or_default();
+        if !existing {
+            track.name = format!(
+                "Запись {:02}",
+                target.unwrap_or(self.project.tracks.len()) + 1
+            );
+        }
+        let draft = Project {
+            tracks: vec![track],
+            format: if existing {
+                self.project.format
+            } else {
+                self.format
+            },
+        };
+        let original = HistoryEntry {
+            action: "Запись с микрофона",
+            project: std::mem::replace(&mut self.project, draft),
+            selected: self.selected,
+            clip: self.clip,
+            cursor: self.cursor,
+        };
+        self.recorder = Some(Recorder {
+            original,
+            target,
+            undo: std::mem::take(&mut self.undo),
+            redo: std::mem::take(&mut self.redo),
+            dirty: self.dirty,
+            history_truncated: false,
+            selection: self.effects.selection.take(),
+            zoom: self.zoom.take(),
+            finish: false,
+            pending_take: None,
+            live: LiveWave::default(),
+        });
+        self.page = Page::Recording;
+        self.selected = 0;
+        if !existing {
+            self.clip = 0;
+            self.start_take();
+        }
+    }
+
+    pub(super) fn start_take(&mut self) {
+        self.player = None;
+        self.effects.selection = None;
+        self.session = Some(Session::start(
+            self.inputs[self.input].clone(),
+            self.format,
+            self.raw,
+            self.project.tracks[0].name.clone(),
+        ));
+    }
+
+    pub(super) fn end_take(&mut self, finish: bool) {
+        if let (Some(rec), Some(session)) = (&mut self.recorder, &self.session) {
+            rec.finish = finish;
+            session.control.stop.store(true, Relaxed);
+            self.busy = Some("Подготовка записи…");
+        }
+    }
+
+    pub(super) fn pause_for_edit(&mut self) {
+        if self.session.is_some()
+            && let Some(rec) = &mut self.recorder
+        {
+            rec.pending_take = Some((self.cursor, self.clip));
+            self.end_take(false);
+        }
+    }
+
+    fn clamp_recording_selection(&mut self) {
+        let len = self.project.len();
+        self.cursor = self.cursor.min(len);
+        self.clip = self.project.tracks[0]
+            .clip_at(self.cursor)
+            .unwrap_or_else(|| self.project.tracks[0].clips.len().saturating_sub(1));
+        if let Some(range) = &mut self.effects.selection {
+            range.end = range.end.min(len);
+            if range.start >= range.end {
+                self.effects.selection = None;
+            }
+        }
+    }
+
+    pub(super) fn leave_recorder(&mut self, commit: bool) {
+        let Some(rec) = self.recorder.take() else {
+            return;
+        };
+        self.player = None;
+        self.dragging = None;
+        let changed = rec.history_truncated || !self.undo.is_empty();
+        let cursor = self.cursor;
+        let clip = self.clip;
+        let draft = std::mem::replace(&mut self.project, rec.original.project);
+        self.selected = rec.original.selected;
+        self.clip = rec.original.clip;
+        self.cursor = rec.original.cursor;
+        self.undo = rec.undo;
+        self.redo = rec.redo;
+        self.dirty = rec.dirty;
+        self.zoom = rec.zoom;
+        self.effects.selection = rec.selection;
+        self.page = if commit { Page::Editor } else { self.return_to };
+        if !commit || !changed {
+            return;
+        }
+        let track = draft.tracks.into_iter().next().unwrap();
+        let replacing = rec
+            .target
+            .filter(|&i| !self.project.tracks[i].clips.is_empty());
+        if track.clips.is_empty() && replacing.is_none() {
+            return;
+        }
+        self.checkpoint(rec.original.action);
+        self.selected = if let Some(i) = replacing {
+            self.project.tracks[i] = track;
+            self.project.include_format(draft.format);
+            i
+        } else {
+            let gain = track.gain_db;
+            let i = self.project.add(track, draft.format, rec.target);
+            self.project.tracks[i].gain_db = gain;
+            i
+        };
+        self.cursor = cursor.min(self.project.len());
+        self.clip = clip;
+        self.zoom = None;
+        self.scroll.scroll_to_item(self.selected);
+    }
+
+    pub(super) fn poll_recording(&mut self) {
+        while let Some(event) = self.session.as_ref().and_then(Session::next_event) {
+            let Some(rec) = &mut self.recorder else { break };
+            match event {
+                recording::Event::Level(sec, peak) => {
+                    rec.live
+                        .push((sec * self.format.rate as f64).round() as usize, peak);
+                }
+                recording::Event::Finished(result) => {
+                    self.session = None;
+                    self.busy = None;
+                    rec.live = LiveWave::default();
+                    let finish = std::mem::take(&mut rec.finish);
+                    let pending = rec.pending_take.take();
+                    match result {
+                        Err(e) => {
+                            self.clamp_recording_selection();
+                            if self.project.len() == 0
+                                && self.undo.is_empty()
+                                && self.redo.is_empty()
+                            {
+                                self.leave_recorder(false);
+                                self.page = Page::Setup;
+                            }
+                            self.error(dialog::message(&e));
+                        }
+                        Ok((mut track, warning)) => {
+                            let take = track.clips.remove(0);
+                            let edit = pending.map(|(start, clip)| {
+                                let cursor = std::mem::replace(&mut self.cursor, start);
+                                self.clip = clip;
+                                (cursor, self.effects.selection.take())
+                            });
+                            let end = self.cursor + take.len;
+                            self.checkpoint(if self.cursor < self.project.len() {
+                                "Перезапись"
+                            } else {
+                                "Запись"
+                            });
+                            self.project.include_format(self.format);
+                            self.clip = self.project.tracks[0].overwrite(self.cursor, take);
+                            self.cursor = end;
+                            if let Some((cursor, selection)) = edit {
+                                self.cursor = cursor;
+                                self.effects.selection = selection;
+                                self.clamp_recording_selection();
+                            }
+                            if finish {
+                                self.leave_recorder(true);
+                            }
+                            if let Some(warning) = warning {
+                                self.error(warning);
+                            }
+                        }
+                    }
+                }
+                recording::Event::Cancelled => {
+                    self.session = None;
+                    self.busy = None;
+                    self.leave_recorder(false);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LiveWave;
+
+    #[test]
+    fn long_live_preview_keeps_transients_and_exact_duration() {
+        let mut live = LiveWave::default();
+        for tick in 1..=20000 {
+            live.push(tick * 960, if tick == 2 { 1. } else { 0.1 });
+        }
+        assert_eq!(live.frames, 20000 * 960);
+        assert!(live.peaks.len() <= 4096);
+        assert_eq!(live.peaks[0], 1.);
+        assert_eq!(live.level, 0.1);
+    }
+}

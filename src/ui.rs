@@ -5,6 +5,7 @@ mod effects;
 mod files;
 mod header;
 mod motion;
+mod recorder;
 mod screens;
 mod settings;
 
@@ -111,6 +112,9 @@ enum Cmd {
     Bits(u16),
     Raw,
     Record,
+    RecordSelected,
+    SelectAll,
+    Effects,
     Pause,
     Stop,
     CancelRecording,
@@ -178,8 +182,7 @@ pub struct Studio {
     raw: bool,
     format: Format,
     session: Option<Session>,
-    levels: VecDeque<f32>,
-    elapsed: f64,
+    recorder: Option<recorder::Recorder>,
     busy: Option<&'static str>,
     note: Option<(String, bool)>,
     dialog: Option<Dialog>,
@@ -207,7 +210,7 @@ impl Studio {
                 }
                 let dialog = if s.busy.is_some() {
                     Dialog::Busy
-                } else if s.session.is_some() {
+                } else if s.recorder.is_some() {
                     Dialog::Recording
                 } else if s.dirty {
                     Dialog::Exit
@@ -246,8 +249,7 @@ impl Studio {
             raw: false,
             format: Format::default(),
             session: None,
-            levels: VecDeque::new(),
-            elapsed: 0.,
+            recorder: None,
             busy: None,
             note: None,
             dialog: None,
@@ -272,6 +274,9 @@ impl Studio {
     fn remember_edit(&mut self, action: &'static str) {
         if self.undo.len() >= 32 {
             self.undo.pop_front();
+            if let Some(rec) = &mut self.recorder {
+                rec.history_truncated = true;
+            }
         }
         self.undo.push_back(HistoryEntry {
             action,
@@ -308,9 +313,10 @@ impl Studio {
                 self.undo.push_back(entry);
             }
         }
-        if !self.project.tracks.is_empty() {
+        if self.recorder.is_none() && !self.project.tracks.is_empty() {
             self.scroll.scroll_to_item(self.selected);
         }
+        self.follow_recording();
         self.dirty = true;
     }
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -417,6 +423,21 @@ impl Studio {
         if self.project.len() == 0 {
             return;
         }
+        if self.recorder.is_some() {
+            let range = self.effects.selection.clone().unwrap_or_else(|| {
+                let start = if self.cursor < self.project.len() {
+                    self.cursor
+                } else {
+                    0
+                };
+                start..self.project.len()
+            });
+            match Playback::preview(&self.project.tracks[0], None, self.format.rate, range) {
+                Ok(p) => self.player = Some(p),
+                Err(e) => self.error(dialog::message(&e)),
+            }
+            return;
+        }
         if self.cursor >= self.project.len() {
             self.cursor = 0;
         }
@@ -433,12 +454,19 @@ impl Studio {
         if self.busy.is_some() {
             return;
         }
+        if self.session.is_some() && !matches!(cmd, Cmd::Pause | Cmd::Stop | Cmd::CancelRecording) {
+            return;
+        }
         self.note = None;
         self.dragging = None;
         self.effects.menu = None;
         let has = !self.project.tracks.is_empty();
         match cmd {
             Cmd::SelectRange => self.effects.select_mode = !self.effects.select_mode,
+            Cmd::Effects if self.effects.selection.is_some() => {
+                let size = window.viewport_size();
+                self.effects.menu = Some(point(size.width - px(268.), size.height - px(342.)));
+            }
             Cmd::CaptureNoise => self.capture_noise(cx),
             Cmd::OpenEffect(effect) if self.effects.selection.is_some() => {
                 self.show_dialog(Dialog::Effect(effect));
@@ -483,33 +511,22 @@ impl Studio {
             Cmd::Rate(r) => self.format.rate = r,
             Cmd::Bits(b) => self.format.bits = b,
             Cmd::Raw => self.raw = !self.raw,
-            Cmd::Record if !self.inputs.is_empty() => {
-                self.levels.clear();
-                self.elapsed = 0.;
-                let index = self
-                    .empty_target(self.return_to)
-                    .unwrap_or(self.project.tracks.len());
-                self.session = Some(Session::start(
-                    self.inputs[self.input].clone(),
-                    self.format,
-                    self.raw,
-                    format!("Запись {:02}", index + 1),
-                ));
-                self.page = Page::Recording;
+            Cmd::Record | Cmd::RecordSelected if !self.inputs.is_empty() => {
+                self.open_recorder(matches!(cmd, Cmd::RecordSelected));
             }
-            Cmd::Pause => {
-                if let Some(s) = &self.session {
-                    s.control.pause.fetch_xor(true, Relaxed);
-                }
-            }
-            Cmd::Stop => {
-                if let Some(s) = &self.session {
-                    s.control.stop.store(true, Relaxed);
-                    self.busy = Some("Подготовка дорожки…");
-                }
-            }
-            Cmd::CancelRecording if self.session.is_some() => {
+            Cmd::Pause if self.session.is_some() => self.end_take(false),
+            Cmd::Pause if self.recorder.is_some() => self.start_take(),
+            Cmd::Stop if self.session.is_some() => self.end_take(true),
+            Cmd::Stop if self.recorder.is_some() => self.leave_recorder(true),
+            Cmd::CancelRecording if self.recorder.is_some() => {
                 self.show_dialog(Dialog::CancelRecording);
+            }
+            Cmd::SelectAll if self.project.len() > 0 => {
+                self.player = None;
+                self.zoom = None;
+                self.cursor = 0;
+                self.clip = 0;
+                self.effects.selection = Some(0..self.project.len());
             }
             Cmd::Open | Cmd::ImportInto(_) => {
                 if let Cmd::ImportInto(i) = cmd {
@@ -528,6 +545,9 @@ impl Studio {
             )),
             Cmd::Rewind => {
                 self.player = None;
+                if self.recorder.is_some() {
+                    self.effects.selection = None;
+                }
                 self.zoom = None;
                 self.cursor = 0;
                 self.clip = 0;
@@ -570,7 +590,21 @@ impl Studio {
                     _ => {}
                 }
                 if let Some(player) = &self.player {
-                    player.update_gains(&self.project);
+                    if self.recorder.is_some() {
+                        player.update_preview_gain(t);
+                    } else {
+                        player.update_gains(&self.project);
+                    }
+                }
+            }
+            Cmd::Remove if self.recorder.is_some() => {
+                if let Some(range) = self.effects.selection.clone() {
+                    self.checkpoint("Удаление выделения");
+                    self.project.tracks[0].delete_range(range.clone());
+                    self.cursor = range.start.min(self.project.len());
+                    self.clip = self.project.tracks[0]
+                        .clip_at(self.cursor)
+                        .unwrap_or_else(|| self.project.tracks[0].clips.len().saturating_sub(1));
                 }
             }
             Cmd::Remove if has => {
@@ -614,7 +648,9 @@ impl Studio {
         self.selected = self
             .selected
             .min(self.project.tracks.len().saturating_sub(1));
-        self.cursor = self.cursor.min(self.project.len());
+        if self.recorder.is_none() {
+            self.cursor = self.cursor.min(self.project.len());
+        }
         self.clip = self.clip.min(
             self.project
                 .tracks
@@ -636,8 +672,16 @@ impl Studio {
             let end = if self.effects.preview.is_some() {
                 self.effects.selection.as_ref().map_or(0, |range| range.end)
             } else {
-                self.cursor = position;
-                self.project.len()
+                let end = if self.recorder.is_some() {
+                    self.effects
+                        .selection
+                        .as_ref()
+                        .map_or(self.project.len(), |r| r.end)
+                } else {
+                    self.project.len()
+                };
+                self.cursor = position.min(end);
+                end
             };
             if let Ok(e) = p.errors.try_recv() {
                 self.error(dialog::message(&e));
@@ -649,53 +693,16 @@ impl Studio {
                 self.effects.preview = None;
             }
         }
-        if let Some(s) = &self.session {
-            while let Some(event) = s.next_event() {
-                match event {
-                    recording::Event::Level(sec, peak) => {
-                        self.elapsed = sec;
-                        if self.levels.len() >= 160 {
-                            self.levels.pop_front();
-                        }
-                        self.levels.push_back(peak);
-                    }
-                    recording::Event::Finished(result) => {
-                        self.session = None;
-                        self.busy = None;
-                        match result {
-                            Err(e) => {
-                                self.page = Page::Setup;
-                                self.error(dialog::message(&e));
-                            }
-                            Ok((mut t, warning)) => {
-                                self.checkpoint("Запись дорожки");
-                                t.clips[0].start = self.cursor;
-                                let target = self.empty_target(self.return_to);
-                                self.selected = self.project.add(t, self.format, target);
-                                self.clip = 0;
-                                self.page = Page::Editor;
-                                self.scroll.scroll_to_item(self.selected);
-                                if let Some(w) = warning {
-                                    self.error(w);
-                                }
-                            }
-                        }
-                        break;
-                    }
-                    recording::Event::Cancelled => {
-                        self.session = None;
-                        self.busy = None;
-                        self.page = self.return_to;
-                        break;
-                    }
-                }
-            }
+        let following = self.session.is_some() || self.player.is_some();
+        self.poll_recording();
+        if following && self.effects.preview.is_none() {
+            self.follow_recording();
         }
         if matches!(self.dialog, Some(Dialog::Busy)) && self.busy.is_none()
             || matches!(
                 self.dialog,
                 Some(Dialog::Recording | Dialog::CancelRecording)
-            ) && self.session.is_none()
+            ) && self.recorder.is_none()
         {
             self.dialog = None;
         }
@@ -728,21 +735,23 @@ impl Studio {
             (Page::Home | Page::Editor, "o", true) => Cmd::Open,
             (Page::Setup, "escape", _) => Cmd::Back,
             (Page::Setup, "enter", _) => Cmd::Record,
-            (Page::Recording, "space", _) => Cmd::Pause,
+            (Page::Recording, "space", _) if self.player.is_some() => Cmd::Play,
+            (Page::Recording, "space" | "r", false) => Cmd::Pause,
+            (Page::Recording, "a", true) => Cmd::SelectAll,
             (Page::Recording, "enter", _) => Cmd::Stop,
             (Page::Recording, "escape", _) => Cmd::CancelRecording,
             (Page::Editor | Page::Settings, "escape", _) => Cmd::Home,
             (Page::Editor, "space", _) => Cmd::Play,
-            (Page::Editor, "home", _) => Cmd::Rewind,
+            (Page::Recording | Page::Editor, "home", _) => Cmd::Rewind,
             (Page::Editor, "t", true) => Cmd::AddTrack,
-            (Page::Editor, "delete", _) => Cmd::Remove,
+            (Page::Recording | Page::Editor, "delete", _) => Cmd::Remove,
             (Page::Editor, "s", true) if e.keystroke.modifiers.shift => Cmd::SaveProjectAs,
             (Page::Editor, "s", true) => Cmd::SaveProject,
             (Page::Editor, "e", true) => Cmd::Export,
-            (Page::Editor, "s", false) => Cmd::Split,
-            (Page::Editor, "z", true) if e.keystroke.modifiers.shift => Cmd::Redo,
-            (Page::Editor, "z", true) => Cmd::Undo,
-            (Page::Editor, "y", true) => Cmd::Redo,
+            (Page::Recording | Page::Editor, "s", false) => Cmd::Split,
+            (Page::Recording | Page::Editor, "z", true) if e.keystroke.modifiers.shift => Cmd::Redo,
+            (Page::Recording | Page::Editor, "z", true) => Cmd::Undo,
+            (Page::Recording | Page::Editor, "y", true) => Cmd::Redo,
             _ => return,
         };
         self.act(cmd, w, cx);
@@ -821,7 +830,7 @@ impl Render for Studio {
 
 impl Studio {
     pub(crate) fn can_restart(&self) -> bool {
-        !self.dirty && self.session.is_none() && self.busy.is_none() && self.dialog.is_none()
+        !self.dirty && self.recorder.is_none() && self.busy.is_none() && self.dialog.is_none()
     }
 
     #[cfg_attr(all(debug_assertions, feature = "hot-reload"), inline(never))]
@@ -870,7 +879,11 @@ impl Studio {
                 |el, (msg, error)| {
                     let color = if error { ROSE } else { MINT };
                     let dismiss = self.busy.is_none();
-                    let bottom = if self.page == Page::Editor { 74. } else { 14. };
+                    let bottom = if matches!(self.page, Page::Editor | Page::Recording) {
+                        74.
+                    } else {
+                        14.
+                    };
                     let status = row()
                         .id("status")
                         .occlude()

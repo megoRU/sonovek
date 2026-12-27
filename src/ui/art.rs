@@ -176,37 +176,3 @@ pub(super) fn artwork(record: bool, hover: f32, intro: f32) -> impl IntoElement 
     .h(px(174.))
     .flex_none()
 }
-pub(super) fn live(levels: VecDeque<f32>, pause: AnimationPhase) -> impl IntoElement {
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            let mut b = Brush { window, bounds };
-            let w = bounds.size.width.as_f32();
-            let y = bounds.size.height.as_f32() / 2.;
-            for i in 0usize..160 {
-                let level = levels
-                    .get(i.wrapping_sub(160 - levels.len()))
-                    .copied()
-                    .unwrap_or(0.);
-                let height = 3. + level.min(1.).sqrt() * (2. * y - 5.);
-                let color = if level >= 0.999 {
-                    0xff3838
-                } else if level > 0. {
-                    ROSE
-                } else {
-                    LINE
-                };
-                b.rect(
-                    i as f32 * w / 160.,
-                    y - height / 2.,
-                    2.8,
-                    height,
-                    1.4,
-                    pause.interpolate(rgb(color), rgb(DIM)),
-                );
-            }
-        },
-    )
-    .w_full()
-    .h(px(148.))
-}

@@ -232,6 +232,35 @@ impl Track {
         self.clips.insert(i + 1, right);
         Some(i + 1)
     }
+    // Split only at the two boundaries. The untouched pieces retain their
+    // original sample offsets, effect renders and fade envelopes.
+    fn remove_span(&mut self, range: std::ops::Range<usize>) -> usize {
+        self.split(range.start);
+        self.split(range.end);
+        let first = self.clips.partition_point(|c| c.end() <= range.start);
+        let last = self.clips.partition_point(|c| c.start < range.end);
+        self.clips.drain(first..last);
+        first
+    }
+
+    pub fn overwrite(&mut self, start: usize, mut take: Clip) -> usize {
+        take.start = start;
+        let index = self.remove_span(start..take.end());
+        self.clips.insert(index, take);
+        index
+    }
+
+    pub fn delete_range(&mut self, range: std::ops::Range<usize>) {
+        if range.is_empty() {
+            return;
+        }
+        let duration = range.len();
+        let first = self.remove_span(range);
+        for clip in &mut self.clips[first..] {
+            clip.start -= duration;
+        }
+    }
+
     pub fn move_bounds(&self, i: usize) -> (usize, usize) {
         let min = if i == 0 { 0 } else { self.clips[i - 1].end() };
         let max = self.clips.get(i + 1).map_or(usize::MAX, |c| c.start) - self.clips[i].len;
@@ -441,12 +470,16 @@ impl Project {
             .map(|(_, start, slot)| (start, slot))
             .or_else(|| slot_at(desired).map(|slot| (desired, slot)))
     }
+    pub fn include_format(&mut self, format: Format) {
+        self.format.channels = self.format.channels.max(format.channels);
+        self.format.bits = self.format.bits.max(format.bits);
+    }
+
     pub fn add(&mut self, track: Track, format: Format, target: Option<usize>) -> usize {
         if self.len() == 0 {
             self.format = format;
         }
-        self.format.channels = self.format.channels.max(format.channels);
-        self.format.bits = self.format.bits.max(format.bits);
+        self.include_format(format);
         if let Some(i) = target.filter(|&i| self.tracks.get(i).is_some_and(|t| t.clips.is_empty()))
         {
             self.tracks[i].name = track.name;
@@ -525,6 +558,10 @@ pub struct Playback {
     gains: Arc<[AtomicU32]>,
 }
 impl Playback {
+    pub fn update_preview_gain(&self, track: &Track) {
+        self.gains[0].store(track.gain().to_bits(), Ordering::Relaxed);
+    }
+
     pub fn update_gains(&self, project: &Project) {
         for (gain, value) in self.gains.iter().zip(project.gains()) {
             gain.store(value.to_bits(), Ordering::Relaxed);
@@ -687,6 +724,103 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn overdub_preserves_both_sides_across_cuts_gaps_and_fades() -> Result<()> {
+        let mut track = Track::new("Voice".into(), vec![[0.8; 2]; 20])?;
+        track.clips[0].set_fade_in_len(8);
+        track.clips[0].set_fade_len(8);
+        for cut in [5, 9, 14] {
+            track.split(cut);
+        }
+        track.clips[1].trim_end(7);
+        let mut project = Project::default();
+        project.add(track, Format::default(), None);
+        let original = project.mix();
+        let take = Track::new("Take".into(), vec![[0.25; 2]; 11])?;
+        let index = project.tracks[0].overwrite(4, take.clips[0].clone());
+        assert_eq!(index, 1);
+        assert_eq!(project.len(), 20);
+        assert_eq!(project.tracks[0].clips.len(), 3);
+        let edited = project.mix();
+        for i in 0..20 {
+            assert_eq!(
+                edited.frame(i),
+                if (4..15).contains(&i) {
+                    [0.25; 2]
+                } else {
+                    original.frame(i)
+                }
+            );
+        }
+        project.tracks[0].overwrite(15, take.clips[0].clone());
+        assert_eq!(project.len(), 26);
+        assert_eq!(project.mix().frame(25), [0.25; 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn punch_in_and_delete_match_sample_edits_at_every_boundary() -> Result<()> {
+        let mut original = Project::default();
+        let mut track = Track::new(
+            "Voice".into(),
+            (1..=12).map(|i| [i as f32 / 16.; 2]).collect(),
+        )?;
+        track.split(4);
+        track.split(8);
+        track.clips[1].trim_start(6);
+        original.add(track, Format::default(), None);
+        let before = original.mix();
+        let take = Track::new("Take".into(), vec![[-0.5; 2]; 12])?;
+        for start in 0..=12 {
+            for len in 1..=12 {
+                let mut clip = take.clips[0].clone();
+                clip.trim_end(len);
+                let mut project = original.clone();
+                project.tracks[0].overwrite(start, clip);
+                let after = project.mix();
+                let mut cut = original.clone();
+                cut.tracks[0].delete_range(start..start + len);
+                let shorter = cut.mix();
+                for i in 0..=24 {
+                    let expected = if (start..start + len).contains(&i) {
+                        [-0.5; 2]
+                    } else {
+                        before.frame(i)
+                    };
+                    assert_eq!(after.frame(i), expected);
+                    assert_eq!(
+                        shorter.frame(i),
+                        before.frame(if i < start { i } else { i + len })
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn delete_range_closes_only_the_selected_time_and_can_empty_the_lane() -> Result<()> {
+        let mut track = Track::new(
+            "Voice".into(),
+            (0..12).map(|i| [i as f32 / 16.; 2]).collect(),
+        )?;
+        track.split(4);
+        track.split(8);
+        let undo = track.clone();
+        track.delete_range(2..9);
+        assert_eq!(track.end(), 5);
+        assert_eq!(track.clips[1].start, 2);
+        assert_eq!(track.clips[1].sample(0), [9. / 16.; 2]);
+        assert_eq!(undo.clips[1].sample(0), [4. / 16.; 2]);
+        track.delete_range(0..5);
+        assert!(track.clips.is_empty());
+        let take = Track::new("Take".into(), vec![[0.25; 2]; 3])?;
+        track.overwrite(0, take.clips[0].clone());
+        track.overwrite(1, take.clips[0].clone());
+        assert_eq!(track.end(), 4);
         Ok(())
     }
 

@@ -371,6 +371,28 @@ impl Studio {
                                 )),
                             0,
                         ))
+                        .when(
+                            self.return_to == Page::Editor
+                                && self
+                                    .project
+                                    .tracks
+                                    .get(self.selected)
+                                    .is_some_and(|t| !t.clips.is_empty()),
+                            |el| {
+                                el.child(
+                                    button(
+                                        cx,
+                                        "selected-take",
+                                        Cmd::RecordSelected,
+                                        "audio-lines",
+                                        "На выбранную дорожку",
+                                        PANEL,
+                                        input.is_some(),
+                                    )
+                                    .h(px(46.)),
+                                )
+                            },
+                        )
                         .child(
                             button(
                                 cx,
@@ -383,125 +405,6 @@ impl Studio {
                             )
                             .px_6()
                             .h(px(46.)),
-                        ),
-                ),
-        )
-    }
-    pub(super) fn recording(&self, cx: &Context<Self>) -> Div {
-        let paused = self
-            .session
-            .as_ref()
-            .is_some_and(|s| s.control.pause.load(Relaxed));
-        let color = if paused { DIM } else { ROSE };
-        col().size_full().items_center().justify_center().child(
-            col()
-                .w(px(720.))
-                .items_center()
-                .gap_5()
-                .child(
-                    row()
-                        .gap_2()
-                        .child(
-                            div()
-                                .size(px(10.))
-                                .rounded_full()
-                                .with_spring("record-light", spring(paused), |el, pause| {
-                                    el.bg(pause.interpolate(rgb(ROSE), rgb(DIM)))
-                                })
-                                .with_animation(
-                                    "record-pulse",
-                                    Animation::new(Duration::from_millis(1500)).repeat(),
-                                    move |el, t| {
-                                        el.map_element(|el| {
-                                            let pulse = (t * std::f32::consts::PI).sin().powi(2);
-                                            el.opacity(if paused { 1. } else { 1. - 0.45 * pulse })
-                                        })
-                                    },
-                                ),
-                        )
-                        .child(enter(
-                            ("record-state", paused as usize),
-                            bold(
-                                if paused {
-                                    "Пауза"
-                                } else if self.elapsed == 0. {
-                                    "Подключение…"
-                                } else {
-                                    "Идёт запись"
-                                },
-                                16.,
-                                color,
-                            ),
-                            0,
-                        )),
-                )
-                .child(label(clock(self.elapsed), 60., TEXT).font_family(MONO_FONT))
-                .child(
-                    col()
-                        .w_full()
-                        .p_5()
-                        .gap_3()
-                        .rounded(px(18.))
-                        .bg(rgb(SURFACE))
-                        .child(
-                            row()
-                                .gap_3()
-                                .child(icon("mic", 16., DIM))
-                                .child(
-                                    label(self.inputs[self.input].name.clone(), 14., TEXT)
-                                        .flex_1()
-                                        .truncate(),
-                                )
-                                .when(self.raw, |e| e.child(bold("RAW", 12., MINT))),
-                        )
-                        .child({
-                            let levels = self.levels.clone();
-                            div().w_full().with_spring(
-                                "record-wave",
-                                spring(paused),
-                                move |el, pause| el.child(art::live(levels, pause)),
-                            )
-                        }),
-                )
-                .child(label(self.format.description(), 14., DIM))
-                .child(
-                    row()
-                        .mt_2()
-                        .gap_3()
-                        .child(
-                            button(
-                                cx,
-                                "cancel-recording",
-                                Cmd::CancelRecording,
-                                "x",
-                                "Отменить",
-                                PANEL,
-                                true,
-                            )
-                            .h(px(46.))
-                            .w(px(160.)),
-                        )
-                        .child(
-                            button(
-                                cx,
-                                "pause",
-                                Cmd::Pause,
-                                if paused { "play" } else { "pause" },
-                                if paused {
-                                    "Продолжить"
-                                } else {
-                                    "Пауза"
-                                },
-                                PANEL,
-                                true,
-                            )
-                            .h(px(46.))
-                            .w(px(160.)),
-                        )
-                        .child(
-                            button(cx, "stop", Cmd::Stop, "square", "Завершить", ROSE, true)
-                                .h(px(46.))
-                                .w(px(160.)),
                         ),
                 ),
         )

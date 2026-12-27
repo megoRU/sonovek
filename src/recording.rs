@@ -96,7 +96,7 @@ impl Session {
             let finished = match take {
                 Ok((track, warning)) => {
                     if result.is_err() {
-                        sink.warning = Some("Запись прервалась. Полученный звук добавлен в проект. Проверьте микрофон.".into());
+                        sink.warning = Some("Запись прервалась. Полученный звук остался на дорожке. Проверьте микрофон.".into());
                     }
                     Ok((track, warning.or(sink.warning)))
                 }
@@ -151,7 +151,7 @@ fn write_take(
         .and_then(|_| writer.flush());
     let warning = result
         .err()
-        .map(|e| format!("Запись остановлена. {e}. Полученная часть добавлена в проект."));
+        .map(|e| format!("Запись остановлена. {e}. Полученный звук остался на дорожке."));
     Ok((writer.into_track(name)?, warning))
 }
 

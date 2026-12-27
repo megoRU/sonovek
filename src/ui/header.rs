@@ -18,6 +18,9 @@ impl Studio {
             })
             .child(img(Arc::clone(&LOGO)).size(px(26.)).flex_none())
             .child(bold("Sonovek", 17., TEXT).flex_none())
+            .when(self.page == Page::Recording, |el| {
+                el.child(label(" /  Запись с микрофона", 14., DIM))
+            })
             .when(self.page == Page::Home, |el| {
                 el.child(label(format!("v{}", update::VERSION), 12., DIM))
             })
