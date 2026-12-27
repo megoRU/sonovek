@@ -23,37 +23,73 @@ pub(super) struct Recorder {
     // A pointer gesture can move the edit cursor before the audio worker
     // finishes. Keep the original destination and undo position until then.
     pub pending_take: Option<(usize, usize)>,
-    pub live: LiveWave,
+    pub live: Rc<LiveWave>,
 }
+
+// Each level covers eight times as much time as the preceding one.
+// Keep recent samples exact and retain older transients at overview resolution.
+const HISTORY: usize = 65_536;
+const GROUP: usize = 8;
 
 #[derive(Default, Clone)]
 pub(super) struct LiveWave {
     pub frames: usize,
-    pub peaks: Vec<f32>,
-    ticks: usize,
-    scale: u32,
+    samples: usize,
+    input_per_frame: f64,
+    levels: Vec<VecDeque<f32>>,
 }
 
 impl LiveWave {
-    // Limit redraw and storage costs even for multi-hour takes. Finalized
-    // audio uses the editor's full-resolution peak cache.
-    fn push(&mut self, frames: usize, level: f32) {
-        self.frames = frames;
-        let mut i = self.ticks >> self.scale;
-        if i == 4096 {
-            for j in 0..2048 {
-                self.peaks[j] = self.peaks[j * 2].max(self.peaks[j * 2 + 1]);
+    fn push(&mut self, peaks: &[f32], input_rate: u32, project_rate: u32) {
+        self.input_per_frame = f64::from(input_rate) / f64::from(project_rate);
+        for &peak in peaks {
+            let mut step = 1;
+            let mut level = 0;
+            loop {
+                if level == self.levels.len() {
+                    // When a level is first needed, its first bin is already complete.
+                    let mut bins = VecDeque::new();
+                    if let Some(previous) = self.levels.last() {
+                        bins.push_back(previous.iter().take(GROUP).copied().fold(0., f32::max));
+                    }
+                    self.levels.push(bins);
+                }
+                let bins = &mut self.levels[level];
+                if self.samples.is_multiple_of(step) {
+                    if bins.len() == HISTORY {
+                        bins.pop_front();
+                    }
+                    bins.push_back(peak);
+                } else {
+                    let current = bins.back_mut().unwrap();
+                    *current = current.max(peak);
+                }
+                if self.samples / step < GROUP {
+                    break;
+                }
+                step *= GROUP;
+                level += 1;
             }
-            self.peaks.truncate(2048);
-            self.scale += 1;
-            i /= 2;
+            self.samples += 1;
         }
-        if i == self.peaks.len() {
-            self.peaks.push(level);
-        } else {
-            self.peaks[i] = self.peaks[i].max(level);
+        self.frames = (self.samples as f64 / self.input_per_frame).round() as usize;
+    }
+
+    pub fn peak(&self, first: usize, last: usize) -> f32 {
+        let start = (first as f64 * self.input_per_frame).round() as usize;
+        let end = (last as f64 * self.input_per_frame).round() as usize;
+        let mut step = 1;
+        for (i, bins) in self.levels.iter().enumerate() {
+            let offset = self.samples.div_ceil(step) - bins.len();
+            if i + 1 < self.levels.len() && (start / step < offset || (end - start) / step >= 32) {
+                step *= GROUP;
+                continue;
+            }
+            let first = (start / step).saturating_sub(offset).min(bins.len() - 1);
+            let last = (end.div_ceil(step).saturating_sub(offset)).clamp(first + 1, bins.len());
+            return bins.range(first..last).copied().fold(0., f32::max);
         }
-        self.ticks += 1;
+        0.
     }
 }
 
@@ -99,7 +135,7 @@ impl Studio {
             zoom: self.zoom.take(),
             after_take: AfterTake::Pause,
             pending_take: None,
-            live: LiveWave::default(),
+            live: Rc::default(),
         });
         self.page = Page::Recording;
         self.selected = 0;
@@ -112,6 +148,7 @@ impl Studio {
     pub(super) fn start_take(&mut self) {
         self.player = None;
         self.effects.selection = None;
+        self.lock_recording_scale();
         self.session = Some(Session::start(
             self.inputs[self.input].clone(),
             self.format,
@@ -200,14 +237,13 @@ impl Studio {
         while let Some(event) = self.session.as_ref().and_then(Session::next_event) {
             let Some(rec) = &mut self.recorder else { break };
             match event {
-                recording::Event::Level(sec, peak) => {
-                    rec.live
-                        .push((sec * self.format.rate as f64).round() as usize, peak);
+                recording::Event::Waveform { rate, peaks } => {
+                    Rc::make_mut(&mut rec.live).push(&peaks, rate, self.format.rate);
                 }
                 recording::Event::Finished(result) => {
                     self.session = None;
                     self.busy = None;
-                    rec.live = LiveWave::default();
+                    rec.live = Rc::default();
                     let after_take = std::mem::take(&mut rec.after_take);
                     let pending = rec.pending_take.take();
                     match result {
@@ -266,17 +302,36 @@ impl Studio {
 
 #[cfg(test)]
 mod tests {
-    use super::LiveWave;
+    use super::{HISTORY, LiveWave};
 
     #[test]
     fn long_live_preview_keeps_transients_and_exact_duration() {
         let mut live = LiveWave::default();
-        for tick in 1..=20000 {
-            live.push(tick * 960, if tick == 2 { 1. } else { 0.1 });
+        let mut peaks = [0.1; 256];
+        peaks[1] = 1.;
+        live.push(&peaks, 48_000, 48_000);
+        peaks[1] = 0.1;
+        for _ in 1..4096 {
+            live.push(&peaks, 48_000, 48_000);
         }
-        assert_eq!(live.frames, 20000 * 960);
-        assert!(live.peaks.len() <= 4096);
-        assert_eq!(live.peaks[0], 1.);
-        assert_eq!(live.peaks.last(), Some(&0.1));
+        assert_eq!(live.frames, 4096 * 256);
+        assert!(live.levels.iter().all(|bins| bins.len() <= HISTORY));
+        assert_eq!(live.peak(0, 256), 1.);
+        assert_eq!(live.peak(256, 512), 0.1);
+        assert_eq!(live.peak(live.frames - 1, live.frames), 0.1);
+    }
+
+    #[test]
+    fn preview_keeps_detail_between_updates_at_a_different_project_rate() {
+        let mut live = LiveWave::default();
+        let mut peaks = [0.; 256];
+        peaks[80] = 0.8;
+        live.push(&peaks, 48_000, 96_000);
+        assert_eq!(live.frames, 512);
+        assert_eq!(live.peak(158, 160), 0.);
+        assert_eq!(live.peak(160, 162), 0.8);
+        live.push(&[0.; 256], 48_000, 96_000);
+        assert_eq!(live.peak(160, 162), 0.8);
+        assert_eq!(live.peak(162, 164), 0.);
     }
 }

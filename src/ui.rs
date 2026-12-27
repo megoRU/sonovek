@@ -853,10 +853,9 @@ impl Studio {
             Page::Recording => self.recording(cx),
             Page::Editor => self.editor(cx),
         };
-        // The home illustrations animate in place. Translating their parent would
-        // re-snap the entire grid of thin bars on every frame at fractional DPI.
+        // Keep waveform canvases on the pixel grid during page transitions.
         let body = body.flex_1().min_h_0();
-        let body = if self.page == Page::Home {
+        let body = if matches!(self.page, Page::Home | Page::Recording) {
             body.into_any_element()
         } else {
             body.with_animation(

@@ -3,11 +3,68 @@ use crate::ui::recorder::LiveWave;
 
 struct Wave {
     track: Track,
-    live: LiveWave,
+    live: Rc<LiveWave>,
     start: usize,
     selection: Option<std::ops::Range<usize>>,
     view: View,
     overview: Option<View>,
+}
+
+// Anchor pixel boundaries to project time, so scrolling a fractional
+// distance never changes which samples make up an existing column.
+struct Columns {
+    origin: usize,
+    count: usize,
+    frames_per_pixel: f64,
+}
+
+impl Columns {
+    fn new(view: View, width: f32, scale: f32) -> Self {
+        let count = (width * scale).round().max(1.) as usize;
+        let frames_per_pixel = view.span as f64 / count as f64;
+        let origin = (view.start as f64 / frames_per_pixel).round() as usize;
+        Self {
+            origin,
+            count,
+            frames_per_pixel,
+        }
+    }
+
+    fn frame(&self, column: usize) -> usize {
+        (column as f64 * self.frames_per_pixel).round() as usize
+    }
+
+    fn draw(
+        &self,
+        b: &mut art::Brush,
+        start: usize,
+        end: usize,
+        mut peak: impl FnMut(usize, usize) -> f32,
+    ) {
+        if start >= end {
+            return;
+        }
+        let first = (start as f64 / self.frames_per_pixel).floor() as usize;
+        let last = (end as f64 / self.frames_per_pixel).ceil() as usize;
+        let scale = b.window.scale_factor();
+        let pixel = scale.recip();
+        let offset = (b.window.pixel_snap(b.bounds.left()) - b.bounds.left()).as_f32();
+        let h = b.bounds.size.height.as_f32();
+        for i in first.max(self.origin)..last.min(self.origin + self.count) {
+            let from = self.frame(i).clamp(start, end - 1);
+            let to = self.frame(i + 1).clamp(from + 1, end);
+            let level = peak(from, to);
+            let height = (level.min(1.) * h).max(pixel);
+            b.rect(
+                offset + (i - self.origin) as f32 * pixel,
+                (h - height) / 2.,
+                pixel,
+                height,
+                0.,
+                rgb(if level >= 1. { ROSE } else { MINT }),
+            );
+        }
+    }
 }
 
 impl Wave {
@@ -39,42 +96,32 @@ impl Wave {
                     }
                 }
                 b.rect(0., h / 2., w, 1., 0., rgb(MINT).opacity(0.35));
-                // Paint one peak per logical pixel. While recording, hide the old
-                // signal only inside the live take, keeping both neighbours visible.
+                let columns = Columns::new(view, w, b.window.scale_factor());
                 for clip in &self.track.clips {
-                    let left = clip.start.max(view.start);
-                    let right = clip.end().min(view.start + view.span);
-                    if right <= left {
+                    if clip.end() <= view.start || clip.start >= view.start + view.span {
                         continue;
                     }
                     if !compact && clip.start >= view.start {
                         b.rect(x(clip.start), 0., 1., h, 0., rgb(MINT).opacity(0.22));
                     }
-                    for i in x(left).floor() as usize..x(right).ceil() as usize {
-                        let first =
-                            (view.start + frame_at(i as f32, w, view.span)).clamp(left, right - 1);
-                        let last = (view.start + frame_at((i + 1) as f32, w, view.span))
-                            .clamp(first + 1, right);
-                        if (self.start..cursor).contains(&first) {
-                            continue;
-                        }
+                    let peak = |first: usize, last: usize| {
                         let local = first - clip.start;
-                        let level =
-                            clip.peak(local, last - clip.start) * clip.fade_gain(local) * gain;
-                        draw_bar(&mut b, i as f32, 1., h, level);
+                        clip.peak(local, last - clip.start) * clip.fade_gain(local) * gain
+                    };
+                    if self.live.frames == 0 || clip.end() <= self.start || clip.start >= cursor {
+                        columns.draw(&mut b, clip.start, clip.end(), peak);
+                    } else {
+                        columns.draw(&mut b, clip.start, self.start, peak);
+                        columns.draw(&mut b, cursor, clip.end(), peak);
                     }
                 }
                 if self.live.frames > 0 {
-                    let left = x(self.start);
-                    let width = x(cursor) - left;
+                    let left = x(self.start).max(0.);
+                    let width = x(cursor).min(w) - left;
                     b.rect(left, 0., width, h, 0., rgb(ROSE).opacity(0.06));
-                    let step = width / self.live.peaks.len() as f32;
-                    for (i, &peak) in self.live.peaks.iter().enumerate() {
-                        let at = left + i as f32 * step;
-                        if at < w && at + step >= 0. {
-                            draw_bar(&mut b, at, step.max(1.), h, peak * gain);
-                        }
-                    }
+                    columns.draw(&mut b, self.start, cursor, |first, last| {
+                        self.live.peak(first - self.start, last - self.start) * gain
+                    });
                 }
                 if let Some(range) = &self.selection {
                     let left = x(range.start);
@@ -110,18 +157,6 @@ impl Wave {
         )
         .size_full()
     }
-}
-
-fn draw_bar(b: &mut art::Brush, x: f32, width: f32, h: f32, level: f32) {
-    let height = (level.min(1.) * h).max(1.);
-    b.rect(
-        x,
-        (h - height) / 2.,
-        width,
-        height,
-        0.,
-        rgb(if level >= 1. { ROSE } else { MINT }),
-    );
 }
 
 impl Studio {
@@ -381,5 +416,29 @@ impl Studio {
                     ),
             )
             .child(self.recording_transport(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Columns, View};
+
+    #[test]
+    fn scrolling_preserves_the_sample_grid_at_fractional_scaling() {
+        for scale in [1., 1.25, 1.5, 2.] {
+            let view = View {
+                start: 0,
+                span: 288_000,
+            };
+            let first = Columns::new(view, 1053., scale);
+            assert_eq!(first.count, (1053. * scale).round() as usize);
+            assert_eq!(first.frame(first.count), view.span);
+            let next = Columns::new(View { start: 961, ..view }, 1053., scale);
+            assert!(next.origin > 0);
+            for col in next.origin..first.count {
+                assert_eq!(first.frame(col), next.frame(col));
+                assert!(first.frame(col + 1) > first.frame(col));
+            }
+        }
     }
 }

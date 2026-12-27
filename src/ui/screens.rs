@@ -306,7 +306,7 @@ impl Studio {
                                     cx,
                                     "32",
                                     Cmd::Bits(32),
-                                    "32 float",
+                                    "32 бита",
                                     f.bits == 32,
                                     true,
                                 )),

@@ -57,7 +57,7 @@ pub fn inputs() -> Result<Vec<Input>> {
 }
 
 pub enum Event {
-    Level(f64, f32),
+    Waveform { rate: u32, peaks: Vec<f32> },
     Finished(Result<(Track, Option<String>)>),
     Cancelled,
 }
@@ -133,6 +133,8 @@ impl Session {
 }
 
 const PACKET: usize = 4096;
+// Send small batches of sample amplitudes, independent of the disk queue.
+const PREVIEW: usize = 256;
 type Packet = (u32, Vec<Frame>);
 
 fn write_take(
@@ -163,8 +165,7 @@ struct Sink {
     frames: Vec<Frame>,
     count: usize,
     rate: u32,
-    peak: f32,
-    last: usize,
+    peaks: Vec<f32>,
     warning: Option<String>,
 }
 impl Sink {
@@ -182,8 +183,7 @@ impl Sink {
             frames: Vec::with_capacity(PACKET),
             count: 0,
             rate: 0,
-            peak: 0.,
-            last: 0,
+            peaks: Vec::with_capacity(PREVIEW),
             warning: None,
         }
     }
@@ -237,13 +237,13 @@ impl Sink {
                 return;
             }
         }
-        self.peak = self.peak.max(s[0].abs()).max(s[1].abs());
-        if self.count - self.last >= self.rate as usize / 50 {
-            self.last = self.count;
-            let _ = self
-                .tx
-                .send(Event::Level(self.last as f64 / self.rate as f64, self.peak));
-            self.peak = 0.;
+        self.peaks.push(s[0].abs().max(s[1].abs()));
+        if self.peaks.len() == PREVIEW {
+            let peaks = std::mem::replace(&mut self.peaks, Vec::with_capacity(PREVIEW));
+            let _ = self.tx.send(Event::Waveform {
+                rate: self.rate,
+                peaks,
+            });
         }
     }
 }
@@ -363,7 +363,6 @@ mod tests {
         let mut sink = Sink::new(Arc::default(), tx, format, blocks);
         sink.rate = format.rate;
         sink.count = 67_108_864 - 1;
-        sink.last = sink.count;
         sink.control.pause.store(true, Ordering::Relaxed);
         sink.push([1.; 2]);
         sink.control.pause.store(false, Ordering::Relaxed);
@@ -372,7 +371,10 @@ mod tests {
         }
         assert!(sink.active());
         assert_eq!(sink.count, 67_108_864 - 1 + PACKET);
-        assert!(matches!(events.try_recv(), Ok(Event::Level(sec, 0.5)) if sec > 1398.));
+        assert!(
+            matches!(events.try_recv(), Ok(Event::Waveform { rate, peaks })
+            if rate == format.rate && peaks == vec![0.5; PREVIEW])
+        );
         drop(sink);
         let (track, warning) = write_take(rx, format, "take".into())?;
         assert!(warning.is_none());

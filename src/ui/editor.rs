@@ -10,6 +10,21 @@ pub(super) struct View {
 }
 
 impl View {
+    // Keep a constant time scale while the microphone advances. Move only
+    // the visible window once the cursor reaches the final tenth.
+    fn following(self, head: usize, full: usize) -> Self {
+        let margin = self.span / 10;
+        let start = if head < self.start {
+            head.saturating_sub(margin)
+        } else {
+            self.start.max(head.saturating_sub(self.span - margin))
+        };
+        Self {
+            start: start.min(full - self.span),
+            ..self
+        }
+    }
+
     fn fraction(self, frame: usize) -> f32 {
         ((frame as f64 - self.start as f64) / self.span as f64) as f32
     }
@@ -203,33 +218,26 @@ impl Studio {
         }
     }
 
+    pub(super) fn lock_recording_scale(&mut self) {
+        self.zoom = Some(self.view_range());
+    }
+
     pub(super) fn follow_recording(&mut self) {
         if self.recorder.is_none() || self.dragging.is_some() || self.zoom.is_none() {
             return;
         }
         let head = self.playhead();
         let view = self.view_range();
-        if head < view.start || head > view.start + view.span {
-            self.zoom = Some(View {
-                start: head
-                    .saturating_sub(view.span / 4)
-                    .min(self.full_span() - view.span),
-                ..view
-            });
-        }
+        self.zoom = Some(view.following(head, self.full_span()));
     }
 
     fn full_span(&self) -> usize {
         if self.recorder.is_some() {
-            // Keep the ruler stable between updates. Expand only when the
-            // take outgrows the current time window.
-            let unit = 6 * self.project.format.rate as usize;
+            // The overview fits the whole take, independently of the zoom
+            // used by the main waveform.
+            let minimum = 6 * self.project.format.rate as usize;
             let end = self.audio_end();
-            return (end + end / 20)
-                .max(self.playhead())
-                .div_ceil(unit)
-                .next_power_of_two()
-                * unit;
+            return (end + end.div_ceil(9)).max(self.playhead()).max(minimum);
         }
         (self.project.len() * 11 / 10).max(1)
     }
@@ -1295,6 +1303,21 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::{View, frame_at, selection_range};
+
+    #[test]
+    fn recording_follows_without_changing_scale_or_paging() {
+        let mut view = View {
+            start: 0,
+            span: 6000,
+        };
+        for head in 0..30_000 {
+            let next = view.following(head, (head + head.div_ceil(9)).max(6000));
+            assert_eq!(next.span, 6000);
+            assert_eq!(next.start, head.saturating_sub(5400));
+            assert!(next.start - view.start <= 1);
+            view = next;
+        }
+    }
 
     #[test]
     fn empty_tail_is_seekable_but_not_part_of_an_edit() {

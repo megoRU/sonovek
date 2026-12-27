@@ -207,7 +207,7 @@ impl Studio {
         ));
         let quality = if wav {
             screens::field("Разрядность").children(
-                [(16, "16 бит"), (24, "24 бита"), (32, "32 float")].map(|(bits, title)| {
+                [(16, "16 бит"), (24, "24 бита"), (32, "32 бита")].map(|(bits, title)| {
                     screens::option(
                         cx,
                         ("export-bits", bits as usize),

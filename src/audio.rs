@@ -53,7 +53,11 @@ impl Format {
             },
             self.rate as f64 / 1000.,
             self.bits,
-            if self.bits == 32 { " float" } else { "" },
+            if matches!(self.bits, 24 | 32) {
+                "а"
+            } else {
+                ""
+            },
             self.bitrate()
         )
     }
